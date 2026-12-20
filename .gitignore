@@ -1,0 +1,24 @@
+# ---- private runtime data (never commit) ----
+settings.ini
+*-tokens.txt
+*-tokens.txt.*
+strata-daily.csv
+cost-ledger.log
+*.log
+*.log.*
+*.json
+webdata/
+tools/
+preview*.png
+
+# ---- temp / backups / local tools ----
+_*
+*.tmp
+*.bak*
+src/*.bak*
+watchdog.*
+task-sidecar.cmd
+web-sidecar.ps1
+
+# compiled output is local-only; build with build.bat
+FloatMonitor.exe
