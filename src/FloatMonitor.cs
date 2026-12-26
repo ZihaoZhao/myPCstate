@@ -25,9 +25,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("FloatMonitor")]
 [assembly: System.Reflection.AssemblyDescription("DESKTOP HARDWARE AND AI SERVICE MONITOR")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
 
 namespace FloatMonitor
 {
@@ -86,6 +86,7 @@ namespace FloatMonitor
             { Log.Write("Unhandled: " + ev.ExceptionObject); };
             Theme.Init();
             try { CostLedger.Init(); } catch { }
+            try { ActivityHistory.Init(); } catch { }
 
             if (dumpPath != null)
             {
@@ -427,7 +428,7 @@ namespace FloatMonitor
     internal static class SessionMath
     {
         // 会话进度图/忙碌占比的时间窗档位
-        public static readonly int[] SpanPresets = new int[] { 600, 3600, 10800, 86400 };
+        public static readonly int[] SpanPresets = new int[] { 600, 3600, 10800, 43200, 86400 };
 
         public static bool IsSpanPreset(int sec)
         {
@@ -649,6 +650,7 @@ namespace FloatMonitor
 
         // 视频（ComfyUI 产出）
         public int VidTodayCount, VidTotalCount;
+        public int VidTodayVideos, VidTotalVideos, VidTodayImages, VidTotalImages;
         public double VidTodaySec, VidTotalSec, VidTodayCost, VidTotalCost;
 
         public bool LanHasTotals;
@@ -1269,6 +1271,7 @@ namespace FloatMonitor
         private static readonly Dictionary<string, double> _total = new Dictionary<string, double>();
         private static readonly Dictionary<string, double> _today = new Dictionary<string, double>();
         private static readonly Dictionary<string, double> _pending = new Dictionary<string, double>();
+        private static readonly Dictionary<string, double> _pendingHist = new Dictionary<string, double>();
         private static readonly HashSet<string> _base = new HashSet<string>();
         private static string _path;
         private static string _day = DateTime.Now.ToString("yyyy-MM-dd");
@@ -1279,7 +1282,8 @@ namespace FloatMonitor
         private const string Header =
             "# FloatMonitor cost ledger v1 — append-only\r\n" +
             "# base: time|base|component|total|today|day\r\n" +
-            "# delta: time|delta|component|amount|day\r\n";
+            "# delta: time|delta|component|amount|day\r\n" +
+            "# hist: time|hist|component|amount|day  (historical backfill; total only, not today)\r\n";
 
         public static void Init()
         {
@@ -1298,6 +1302,7 @@ namespace FloatMonitor
                 if (!_total.ContainsKey(n)) _total[n] = 0;
                 if (!_today.ContainsKey(n)) _today[n] = 0;
                 if (!_pending.ContainsKey(n)) _pending[n] = 0;
+                if (!_pendingHist.ContainsKey(n)) _pendingHist[n] = 0;
             }
             try
             {
@@ -1352,6 +1357,12 @@ namespace FloatMonitor
                     if (!Dbl(p[3], out amt) || amt < 0) continue;
                     _total[comp] += amt;
                     if (p[4] == _day) _today[comp] += amt;
+                }
+                else if (kind == "hist")
+                {
+                    double amt;
+                    if (!Dbl(p[3], out amt) || amt < 0) continue;
+                    _total[comp] += amt;
                 }
             }
         }
@@ -1416,13 +1427,26 @@ namespace FloatMonitor
             {
                 string n = Names[i];
                 double amt = _pending[n];
-                if (amt <= Eps) continue;
-                string line = now.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture) +
-                    "|delta|" + n + "|" + amt.ToString("0.000000", CultureInfo.InvariantCulture) + "|" + day;
-                if (AppendLineLocked(line))
+                if (amt > Eps)
                 {
-                    _pending[n] = 0;
-                    any = true;
+                    string line = now.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture) +
+                        "|delta|" + n + "|" + amt.ToString("0.000000", CultureInfo.InvariantCulture) + "|" + day;
+                    if (AppendLineLocked(line))
+                    {
+                        _pending[n] = 0;
+                        any = true;
+                    }
+                }
+                double hamt = _pendingHist[n];
+                if (hamt > Eps)
+                {
+                    string hline = now.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture) +
+                        "|hist|" + n + "|" + hamt.ToString("0.000000", CultureInfo.InvariantCulture) + "|" + day;
+                    if (AppendLineLocked(hline))
+                    {
+                        _pendingHist[n] = 0;
+                        any = true;
+                    }
                 }
             }
             if (any) _lastFlush = now;
@@ -1438,7 +1462,8 @@ namespace FloatMonitor
         }
 
         // 把各跟踪器当前累计值与账本对齐：只接受真正的增量，下降/离线/启动未加载都不影响总账。
-        public static void SyncCosts(double local, double lan, double maya, double video)
+        // videoToday 是 ComfyUI 媒体今天的新增费用（按产出文件日期归属），用于区分历史补录，避免旧产出推高今日费用。
+        public static void SyncCosts(double local, double lan, double maya, double video, double videoToday)
         {
             lock (Sync)
             {
@@ -1461,12 +1486,25 @@ namespace FloatMonitor
                     {
                         double d = v - cur;
                         _total[Names[i]] = v;
-                        _today[Names[i]] += d;
-                        _pending[Names[i]] += d;
+                        if (Names[i] == "video")
+                        {
+                            double vToday = 0;
+                            if (!double.IsNaN(videoToday) && !double.IsInfinity(videoToday) && videoToday > 0)
+                                vToday = Math.Min(d, Math.Max(0.0, videoToday - _today["video"]));
+                            double hist = d - vToday;
+                            _today["video"] += vToday;
+                            _pending["video"] += vToday;
+                            _pendingHist["video"] += hist;
+                        }
+                        else
+                        {
+                            _today[Names[i]] += d;
+                            _pending[Names[i]] += d;
+                        }
                     }
                 }
                 double pend = 0;
-                for (int i = 0; i < Names.Length; i++) pend += _pending[Names[i]];
+                for (int i = 0; i < Names.Length; i++) pend += _pending[Names[i]] + _pendingHist[Names[i]];
                 if (pend > Eps && (now - _lastFlush).TotalSeconds >= 120.0)
                     FlushLocked(now, _day);
             }
@@ -1501,6 +1539,396 @@ namespace FloatMonitor
         public static double MayaToday { get { return GetToday("maya"); } }
         public static double VideoTotal { get { return Get("video"); } }
         public static double VideoToday { get { return GetToday("video"); } }
+    }
+
+    // =====================================================================
+    //  本地忙闲历史（只存已完成忙碌区间，供 12h/24h 占用轨与忙碌% 使用）
+    //  服务端 /metrics 默认只回最近 12 条、最多保留 500 条请求，单靠它无法覆盖 24 小时；
+    //  这里把历史区间持久化到 activity-history.log，并从已有硬件关键日志 / DSH 代理日志回填。
+    // =====================================================================
+    internal static class ActivityHistory
+    {
+        private sealed class ActInterval
+        {
+            public string Source;
+            public double Start, End;
+            public string Phase;
+        }
+
+        private static readonly object Sync = new object();
+        private static readonly List<ActInterval> _items = new List<ActInterval>();
+        private static readonly Dictionary<string, bool> _live = new Dictionary<string, bool>();
+        private static readonly Dictionary<string, double> _liveStart = new Dictionary<string, double>();
+        private static readonly DateTime EpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        private static string _path;
+        private static bool _inited;
+        private static bool _needRewrite;
+        private const double KeepSeconds = 168.0 * 3600.0;   // 保留 7 天
+        private const string Header =
+            "# FloatMonitor activity history v1 — completed busy intervals\r\n" +
+            "# source|start_epoch|end_epoch|phase\r\n";
+
+        private static double EpochOf(DateTime local)
+        {
+            return (local.ToUniversalTime() - EpochUtc).TotalSeconds;
+        }
+
+        public static void Init()
+        {
+            lock (Sync) { InitLocked(); }
+        }
+
+        private static void InitLocked()
+        {
+            if (_inited) return;
+            _inited = true;
+            _path = Path.Combine(AppPaths.DataDir, "activity-history.log");
+            _live["maya"] = false; _live["lan"] = false;
+            _liveStart["maya"] = 0; _liveStart["lan"] = 0;
+            LoadLocked();
+            try { ImportHardwareLogsLocked(); } catch { }
+            try { ImportProxyLogsLocked(); } catch { }
+            try { PruneAndRewriteLocked(); } catch { }
+        }
+
+        private static string[] ReadLinesShared(string path)
+        {
+            List<string> list = new List<string>();
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete))
+            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null) list.Add(line);
+            }
+            return list.ToArray();
+        }
+
+        private static void LoadLocked()
+        {
+            try
+            {
+                if (!File.Exists(_path)) return;
+                HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (string raw in File.ReadAllLines(_path, Encoding.UTF8))
+                {
+                    if (raw.Length == 0 || raw[0] == '#') continue;
+                    string[] p = raw.Split('|');
+                    if (p.Length < 4) continue;
+                    // 文件格式：source|start_epoch|end_epoch|phase
+                    string src = p[0];
+                    if (src != "maya" && src != "lan") continue;
+                    double a, b;
+                    if (!double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out a)) continue;
+                    if (!double.TryParse(p[2], NumberStyles.Float, CultureInfo.InvariantCulture, out b)) continue;
+                    if (b <= a) continue;
+                    if (!seen.Add(raw)) { _needRewrite = true; continue; }
+                    ActInterval it = new ActInterval();
+                    it.Source = src; it.Start = a; it.End = b; it.Phase = p[3] == "prefill" ? "prefill" : "busy";
+                    _items.Add(it);
+                }
+            }
+            catch { }
+        }
+
+        private static void PruneAndRewriteLocked()
+        {
+            double cut = DateTime.UtcNow.Subtract(EpochUtc).TotalSeconds - KeepSeconds;
+            int removed = _items.RemoveAll(delegate(ActInterval x) { return x.End < cut; });
+            if (removed == 0 && !_needRewrite) return;
+            _needRewrite = false;
+            StringBuilder sb = new StringBuilder(Header.Length + _items.Count * 48);
+            sb.Append(Header);
+            for (int i = 0; i < _items.Count; i++)
+            {
+                ActInterval x = _items[i];
+                sb.Append(x.Source).Append('|')
+                  .Append(x.Start.ToString("0.000", CultureInfo.InvariantCulture)).Append('|')
+                  .Append(x.End.ToString("0.000", CultureInfo.InvariantCulture)).Append('|')
+                  .Append(x.Phase).Append("\r\n");
+            }
+            string tmp = _path + ".tmp";
+            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+            try { if (File.Exists(_path)) File.Delete(_path); } catch { }
+            try { File.Move(tmp, _path); } catch { }
+        }
+
+        private static void AppendLocked(ActInterval it)
+        {
+            try
+            {
+                if (_path == null) _path = Path.Combine(AppPaths.DataDir, "activity-history.log");
+                string dir = Path.GetDirectoryName(_path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                if (!File.Exists(_path)) File.WriteAllText(_path, Header, new UTF8Encoding(false));
+                string line = it.Source + "|" + it.Start.ToString("0.000", CultureInfo.InvariantCulture) +
+                    "|" + it.End.ToString("0.000", CultureInfo.InvariantCulture) + "|" + it.Phase;
+                File.AppendAllText(_path, line + "\r\n", new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // 已有区间覆盖新区间 70% 以上就视为重复（硬件日志与代理日志只有 ~1 秒边界差）。
+        private static void AddIfNewLocked(string src, double start, double end, string phase)
+        {
+            double dur = end - start;
+            if (dur < 0.35 || start <= 0 || end <= start) return;
+            double overlap = 0;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                ActInterval x = _items[i];
+                if (x.Source != src) continue;
+                double a = Math.Max(start, x.Start), b = Math.Min(end, x.End);
+                if (b > a) overlap += b - a;
+            }
+            if (overlap > dur * 0.70) return;
+            ActInterval it = new ActInterval();
+            it.Source = src; it.Start = start; it.End = end; it.Phase = phase;
+            _items.Add(it);
+            AppendLocked(it);
+        }
+
+        private static bool TryParseTimestamp(string line, out double epoch, out string rest)
+        {
+            epoch = 0; rest = "";
+            if (line == null || line.Length < 20) return false;
+            DateTime dt;
+            if (!DateTime.TryParseExact(line.Substring(0, 19), "yyyy-MM-dd HH:mm:ss",
+                CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out dt)) return false;
+            epoch = EpochOf(dt);
+            rest = line.Substring(19).TrimStart();
+            return true;
+        }
+
+        private static void ImportHardwareLogsLocked()
+        {
+            string dir = AppPaths.DataDir;
+            string[] files = new string[] { Path.Combine(dir, "hardware.log.1"), Path.Combine(dir, "hardware.log") };
+            bool localOpen = false, lanOpen = false;
+            double localStart = 0, lanStart = 0;
+            string lanBusyKey = "";
+            for (int fi = 0; fi < files.Length; fi++)
+            {
+                if (!File.Exists(files[fi])) continue;
+                string[] lines = ReadLinesShared(files[fi]);
+                for (int li = 0; li < lines.Length; li++)
+                {
+                    string line = lines[li];
+                    double t; string rest;
+                    if (!TryParseTimestamp(line, out t, out rest)) continue;
+                    if (rest.StartsWith("LOCAL ", StringComparison.Ordinal))
+                    {
+                        string tail = rest.Substring(6);
+                        int k = tail.IndexOf(" -> ", StringComparison.Ordinal);
+                        if (k < 0) continue;
+                        string oldT = tail.Substring(0, k).Trim();
+                        string np = tail.Substring(k + 4);
+                        int sp = np.IndexOf(' ');
+                        string newT = sp >= 0 ? np.Substring(0, sp) : np;
+                        if (newT == "DeepSeek")
+                        {
+                            if (!localOpen) { localOpen = true; localStart = t; }
+                        }
+                        else if (oldT == "DeepSeek" && localOpen)
+                        {
+                            if (t > localStart) AddIfNewLocked("maya", localStart, t, "busy");
+                            localOpen = false;
+                        }
+                    }
+                    else if (rest.StartsWith("LAN ", StringComparison.Ordinal))
+                    {
+                        string tail = rest.Substring(4);
+                        if (tail.StartsWith("init ", StringComparison.Ordinal) || tail.StartsWith("HOT ", StringComparison.Ordinal)) continue;
+                        int k = tail.IndexOf(" -> ", StringComparison.Ordinal);
+                        if (k < 0) continue;
+                        string oldKey = tail.Substring(0, k).Trim();
+                        string np = tail.Substring(k + 4);
+                        int sp = np.IndexOf(' ');
+                        string newKey = sp >= 0 ? np.Substring(0, sp) : np;
+                        bool newStrataBusy = newKey.StartsWith("strata:", StringComparison.Ordinal) && newKey.EndsWith(":busy", StringComparison.Ordinal);
+                        bool oldStrataBusy = oldKey.StartsWith("strata:", StringComparison.Ordinal) && oldKey.EndsWith(":busy", StringComparison.Ordinal);
+                        if (newStrataBusy)
+                        {
+                            if (lanOpen && newKey != lanBusyKey)
+                            {
+                                if (t > lanStart) AddIfNewLocked("lan", lanStart, t, "busy");
+                                lanStart = t;
+                            }
+                            else if (!lanOpen) { lanOpen = true; lanStart = t; }
+                            lanBusyKey = newKey;
+                        }
+                        else if (oldStrataBusy && lanOpen)
+                        {
+                            if (t > lanStart) AddIfNewLocked("lan", lanStart, t, "busy");
+                            lanOpen = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void ImportProxyLogsLocked()
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dsh", "strata-router");
+            string[] files = new string[] { Path.Combine(dir, "delta-priority-proxy.log.1"), Path.Combine(dir, "delta-priority-proxy.log") };
+            double openStart = 0;
+            for (int fi = 0; fi < files.Length; fi++)
+            {
+                if (!File.Exists(files[fi])) continue;
+                string[] lines = ReadLinesShared(files[fi]);
+                for (int li = 0; li < lines.Length; li++)
+                {
+                    string line = lines[li];
+                    double t; string rest;
+                    if (!TryParseTimestamp(line, out t, out rest)) continue;
+                    if (rest.StartsWith("start /", StringComparison.Ordinal))
+                    {
+                        if (openStart > 0 && t > openStart)
+                        {
+                            AddIfNewLocked("maya", openStart, t, "busy");
+                        }
+                        openStart = t;
+                    }
+                    else if (rest.StartsWith("done priority=", StringComparison.Ordinal) || rest.StartsWith("done ", StringComparison.Ordinal))
+                    {
+                        if (openStart > 0 && t >= openStart)
+                        {
+                            AddIfNewLocked("maya", openStart, t, "busy");
+                            openStart = 0;
+                        }
+                    }
+                    else if (rest.StartsWith("error:", StringComparison.Ordinal) || rest.IndexOf("upstream error", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (openStart > 0 && t >= openStart)
+                        {
+                            AddIfNewLocked("maya", openStart, t, "busy");
+                            openStart = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        public static void Observe(string source, bool busy, double nowEpoch)
+        {
+            if (source != "maya" && source != "lan") return;
+            lock (Sync)
+            {
+                if (!_inited) InitLocked();
+                bool active = _live.ContainsKey(source) && _live[source];
+                if (busy)
+                {
+                    if (!active) { _live[source] = true; _liveStart[source] = nowEpoch; }
+                }
+                else if (active)
+                {
+                    double st = _liveStart[source];
+                    _live[source] = false; _liveStart[source] = 0;
+                    if (nowEpoch - st >= 0.35) AddIfNewLocked(source, st, nowEpoch, "busy");
+                }
+            }
+        }
+
+        public static void CloseAll(double nowEpoch)
+        {
+            lock (Sync)
+            {
+                if (!_inited) return;
+                string[] srcs = new string[] { "maya", "lan" };
+                for (int i = 0; i < srcs.Length; i++)
+                {
+                    string s = srcs[i];
+                    if (_live.ContainsKey(s) && _live[s])
+                    {
+                        double st = _liveStart[s];
+                        _live[s] = false; _liveStart[s] = 0;
+                        if (nowEpoch - st >= 0.35) AddIfNewLocked(s, st, nowEpoch, "busy");
+                    }
+                }
+            }
+        }
+
+        public static List<SessionSeg> GetSegments(string source, double fromEpoch, double toEpoch)
+        {
+            lock (Sync)
+            {
+                if (!_inited) InitLocked();
+                List<SessionSeg> list = new List<SessionSeg>();
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    ActInterval x = _items[i];
+                    if (x.Source != source || x.End <= fromEpoch || x.Start >= toEpoch) continue;
+                    SessionSeg seg = new SessionSeg();
+                    seg.Phase = x.Phase == "prefill" ? "prefill" : "busy";
+                    seg.Start = Math.Max(x.Start, fromEpoch);
+                    seg.End = Math.Min(x.End, toEpoch);
+                    if (seg.End > seg.Start) list.Add(seg);
+                }
+                return list;
+            }
+        }
+
+        // 用历史忙碌区间补齐详细请求区间没有覆盖的部分；重叠处保留详细请求的 prefill/decode 颜色。
+        public static List<SessionSeg> MergeWithDetailed(List<SessionSeg> detailed, List<SessionSeg> history, double w0, double w1)
+        {
+            List<SessionSeg> res = new List<SessionSeg>();
+            if (detailed != null) res.AddRange(detailed);
+            if (history != null)
+            {
+                for (int i = 0; i < history.Count; i++)
+                {
+                    double a = Math.Max(history[i].Start, w0), b = Math.Min(history[i].End, w1);
+                    if (b <= a) continue;
+                    List<double[]> rem = new List<double[]>();
+                    rem.Add(new double[] { a, b });
+                    if (detailed != null)
+                    {
+                        for (int d = 0; d < detailed.Count && rem.Count > 0; d++)
+                        {
+                            double ds = detailed[d].Start, de = detailed[d].End;
+                            if (de <= a || ds >= b) continue;
+                            List<double[]> next = new List<double[]>();
+                            for (int r = 0; r < rem.Count; r++)
+                            {
+                                double ra = rem[r][0], rb = rem[r][1];
+                                if (de <= ra || ds >= rb) { next.Add(rem[r]); continue; }
+                                if (ds > ra) next.Add(new double[] { ra, Math.Min(ds, rb) });
+                                if (de < rb) next.Add(new double[] { Math.Max(de, ra), rb });
+                            }
+                            rem = next;
+                        }
+                    }
+                    for (int r = 0; r < rem.Count; r++)
+                    {
+                        if (rem[r][1] - rem[r][0] < 0.12) continue;
+                        SessionSeg seg = new SessionSeg();
+                        seg.Phase = "busy";
+                        seg.Start = rem[r][0];
+                        seg.End = rem[r][1];
+                        res.Add(seg);
+                    }
+                }
+            }
+            res.Sort(delegate(SessionSeg a, SessionSeg b) { return a.Start.CompareTo(b.Start); });
+            return res;
+        }
+
+        public static double UnionFraction(List<SessionSeg> segs, double span)
+        {
+            if (span <= 0 || segs == null || segs.Count == 0) return 0;
+            double union = 0, curA = 0, curB = 0;
+            bool has = false;
+            for (int i = 0; i < segs.Count; i++)
+            {
+                SessionSeg s = segs[i];
+                if (s.End <= s.Start) continue;
+                if (!has) { curA = s.Start; curB = s.End; has = true; }
+                else if (s.Start <= curB + 0.05) { if (s.End > curB) curB = s.End; }
+                else { union += curB - curA; curA = s.Start; curB = s.End; }
+            }
+            if (has) union += curB - curA;
+            return Math.Max(0.0, Math.Min(1.0, union / span));
+        }
     }
 
     // =====================================================================
@@ -3016,7 +3444,9 @@ namespace FloatMonitor
                     if (!_busy)
                     {
                         _elapsed = 0; _tokPerS = 0; _tokPerSMean = 0; _prefillTokPerS = 0;
-                        _state = _unloaded ? "unloaded" : "idle";
+                        // 请求已到但尚未开始生成（例如刚重启后懒加载视觉编码器、模型就绪中）：
+                        // /status 会返回 busy=false, queued>0，不能显示成「空闲/待命中」。
+                        _state = _queued > 0 ? "queued" : (_unloaded ? "unloaded" : "idle");
                     }
                     else if (_phase == "reading the prompt") _state = "reading";
                     else _state = "generating";
@@ -3104,7 +3534,7 @@ namespace FloatMonitor
                         if (h.TryGetValue("loaded", out o) && o != null)
                             loadedField = !Convert.ToString(o).Equals("False", StringComparison.OrdinalIgnoreCase);
                         _unloaded = unloadedField || !loadedField;
-                        if (_unloaded && !_busy) _state = "unloaded";
+                        if (_unloaded && !_busy && _queued == 0) _state = "unloaded";
                     }
                 }
                 catch { }
@@ -3117,7 +3547,8 @@ namespace FloatMonitor
         private void FetchMetrics()
         {
             Dictionary<string, object> m = null;
-            try { m = GetJson("/metrics", 6000); } catch { }
+            // requests=all 才会返回服务端保留的全部完成请求（默认只回最近 12 条，24h 忙闲会严重失真）
+            try { m = GetJson("/metrics?requests=all", 6000); } catch { }
             lock (_metricsLock)
             {
                 if (m != null)
@@ -3141,7 +3572,8 @@ namespace FloatMonitor
                 if (live != null)
                 {
                     string st = Str(live, "state");
-                    if (st.Length > 0 && !_busy) _state = st;
+                    // 排队中（尤其重启后懒加载尚未开始生成）不能被 /metrics 的 idle 覆盖
+                    if (st.Length > 0 && !_busy && _queued == 0) _state = st;
                     if (live.TryGetValue("prefill_tok_s_mean", out o) && o != null) _prefillTokPerS = Dbl(live, "prefill_tok_s_mean");
                     else _prefillTokPerS = 0;
                     if (live.TryGetValue("prompt_reused", out o) && o != null) _promptReused = Lng(live, "prompt_reused");
@@ -3229,10 +3661,10 @@ namespace FloatMonitor
                 mr.Finish = Str(r, "finish");
                 _requests.Add(mr);
             }
-            if (_requests.Count > 400)
+            if (_requests.Count > 1500)
             {
                 _requests.Sort(delegate(MayaRequest a, MayaRequest b) { return a.Time.CompareTo(b.Time); });
-                _requests.RemoveRange(0, _requests.Count - 400);
+                _requests.RemoveRange(0, _requests.Count - 1500);
                 _reqKeys.Clear();
                 for (int i = 0; i < _requests.Count; i++)
                 {
@@ -3527,9 +3959,27 @@ namespace FloatMonitor
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
             req.Proxy = null;
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                return new JavaScriptSerializer().DeserializeObject(sr.ReadToEnd()) as Dictionary<string, object>;
+            // HttpWebRequest 的 ReadWriteTimeout 是单次读取超时；服务端慢速分段返回时总耗时可能远超标称值。
+            // 加一个硬截止的 Abort 看门狗，防止后台轮询线程被一次慢请求永久占住（导致监控停在旧状态）。
+            int finished = 0;
+            System.Threading.Timer wd = new System.Threading.Timer(delegate
+            {
+                if (Interlocked.CompareExchange(ref finished, 0, 0) == 0)
+                {
+                    try { req.Abort(); } catch { }
+                }
+            }, null, timeoutMs + 250, Timeout.Infinite);
+            try
+            {
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    return new JavaScriptSerializer().DeserializeObject(sr.ReadToEnd()) as Dictionary<string, object>;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref finished, 1);
+                try { wd.Dispose(); } catch { }
+            }
         }
 
         private static Dictionary<string, object> Sub(Dictionary<string, object> d, string key)
@@ -3604,66 +4054,445 @@ namespace FloatMonitor
             double px = (double)width * height;
             return VideoRate720 * px / (1280.0 * 720.0);
         }
+
+        // ComfyUI 图片产出按等价 API 约 0.2 元/张计入费用（与本机视频的等价 API 计费口径一致）。
+        public const double ImageRate = 0.2;
     }
+
+    // =====================================================================
+    //  备机 ComfyUI 媒体扫描（SSH 只读）：列出输出目录里的视频/图片，
+    //  视频用备机 ffprobe 读时长与分辨率，结果供 VideoMeter 计入费用。
+    // =====================================================================
+    internal sealed class RemoteComfyItem
+    {
+        public string Path = "";
+        public bool Video;
+        public long Size;
+        public double Mtime, Sec;
+        public int Width, Height;
+    }
+
+    internal sealed class RemoteComfyProbe
+    {
+        private readonly string _host = "";
+        private readonly string _user = "Administrator";
+        private readonly string _python = @"C:\Python314\python.exe";
+        private readonly string _dirs;
+        private readonly string _ffprobe;
+        private readonly string _keyPath = "";
+        private DateTime _nextPoll = DateTime.MinValue;
+        private DateTime _lastFailLog = DateTime.MinValue;
+        private int _fetching;
+        private List<RemoteComfyItem> _pending;
+        private readonly object _lock = new object();
+
+        private const string ScanScript = @"import os,sys,json,base64,subprocess
+sys.stdout.reconfigure(encoding='utf-8',errors='replace')
+cfg=json.loads(base64.b64decode('__CONFIG_B64__').decode('utf-8'))
+IMG=('.png','.jpg','.jpeg','.webp')
+VID=('.mp4','.webm','.mkv','.mov','.m4v')
+for d in cfg['dirs']:
+    if not os.path.isdir(d): continue
+    for root,dirs,files in os.walk(d):
+        dirs[:]=[x for x in dirs if not x.startswith('.')]
+        for fn in files:
+            ext=os.path.splitext(fn.lower())[1]
+            if ext not in IMG and ext not in VID: continue
+            p=os.path.join(root,fn)
+            try:
+                st=os.stat(p); size=st.st_size; mtime=st.st_mtime
+            except OSError: continue
+            if ext in IMG:
+                sys.stdout.write('I\t%s\t%d\t%.3f\n'%(p,size,mtime))
+            else:
+                sec=0.0; w=0; h=0
+                try:
+                    r=subprocess.run([cfg['ffprobe'],'-v','error','-select_streams','v:0','-show_entries','format=duration:stream=width,height','-of','json',p],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4)
+                    j=json.loads((r.stdout or b'{}').decode('utf-8','replace'))
+                    sec=float((j.get('format') or {}).get('duration') or 0)
+                    for s in (j.get('streams') or []):
+                        w=int(s.get('width') or 0); h=int(s.get('height') or 0)
+                        if w>0 and h>0: break
+                except Exception: pass
+                sys.stdout.write('V\t%s\t%d\t%.3f\t%.3f\t%d\t%d\n'%(p,size,mtime,sec,w,h))
+";
+
+        public RemoteComfyProbe(string lanUrl, string dirs, string ffprobe)
+        {
+            _dirs = dirs == null ? "" : dirs.Trim();
+            _ffprobe = ffprobe == null ? "" : ffprobe.Trim();
+            try { Uri u = new Uri(lanUrl); _host = u.Host; } catch { _host = ""; }
+            try
+            {
+                string kp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh", "id_ed25519");
+                if (File.Exists(kp)) _keyPath = kp;
+            }
+            catch { }
+        }
+
+        public bool Wanted { get { return _host.Length > 0 && _dirs.Length > 0; } }
+
+        public void Poll()
+        {
+            if (!Wanted) return;
+            DateTime now = DateTime.Now;
+            if (now < _nextPoll) return;
+            if (Interlocked.CompareExchange(ref _fetching, 1, 0) != 0) return;
+            _nextPoll = now.AddSeconds(180);
+            ThreadPool.QueueUserWorkItem(delegate { Fetch(); });
+        }
+
+        public List<RemoteComfyItem> TakePending()
+        {
+            lock (_lock)
+            {
+                if (_pending == null) return null;
+                List<RemoteComfyItem> x = _pending;
+                _pending = null;
+                return x;
+            }
+        }
+
+        private void Fetch()
+        {
+            string output = "", err = "";
+            int exitCode = -1;
+            bool timedOut = false;
+            List<RemoteComfyItem> items = null;
+            try
+            {
+                List<string> dl = new List<string>();
+                string[] rawDirs = _dirs.Split(';');
+                for (int i = 0; i < rawDirs.Length; i++)
+                {
+                    string d = rawDirs[i].Trim().Trim('"');
+                    if (d.Length > 0) dl.Add(d);
+                }
+                if (dl.Count == 0) return;
+                Dictionary<string, object> cfg = new Dictionary<string, object>();
+                cfg["dirs"] = dl;
+                cfg["ffprobe"] = _ffprobe;
+                string json = new JavaScriptSerializer().Serialize(cfg);
+                string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
+                string script = ScanScript.Replace("__CONFIG_B64__", b64);
+
+                string ssh = Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh.exe");
+                if (!File.Exists(ssh)) ssh = "ssh";
+                string args = "-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR ";
+                if (!string.IsNullOrEmpty(_keyPath)) args += "-i \"" + _keyPath + "\" ";
+                args += "\"" + _user + "@" + _host + "\" \"" + _python + " -\"";
+                ProcessStartInfo psi = new ProcessStartInfo(ssh, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardInput = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                psi.StandardErrorEncoding = Encoding.UTF8;
+                using (Process p = new Process())
+                {
+                    p.StartInfo = psi;
+                    p.Start();
+                    int finished = 0;
+                    System.Threading.Timer wd = new System.Threading.Timer(delegate
+                    {
+                        if (Interlocked.CompareExchange(ref finished, 0, 0) == 0)
+                        {
+                            try { p.Kill(); } catch { }
+                        }
+                    }, null, 34000, Timeout.Infinite);
+                    try
+                    {
+                        p.StandardInput.Write(script);
+                        p.StandardInput.Close();
+                    }
+                    catch { }
+                    Thread ro = new Thread(delegate() { try { output = p.StandardOutput.ReadToEnd(); } catch { } });
+                    Thread re = new Thread(delegate() { try { err = p.StandardError.ReadToEnd(); } catch { } });
+                    ro.IsBackground = true; re.IsBackground = true;
+                    ro.Start(); re.Start();
+                    if (!p.WaitForExit(30000))
+                    {
+                        timedOut = true;
+                        try { p.Kill(); } catch { }
+                        try { p.WaitForExit(1000); } catch { }
+                    }
+                    Interlocked.Exchange(ref finished, 1);
+                    try { wd.Dispose(); } catch { }
+                    ro.Join(500); re.Join(500);
+                    try { exitCode = p.ExitCode; } catch { }
+                }
+                if (!timedOut && exitCode == 0)
+                {
+                    items = new List<RemoteComfyItem>();
+                    string[] lines = output.Split('\n');
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string line = lines[i].TrimEnd('\r');
+                        if (line.Length == 0) continue;
+                        string[] parts = line.Split('\t');
+                        RemoteComfyItem it = new RemoteComfyItem();
+                        if (parts.Length >= 4 && parts[0] == "I")
+                        {
+                            it.Video = false;
+                            it.Path = parts[1];
+                            long.TryParse(parts[2], out it.Size);
+                            double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out it.Mtime);
+                            if (it.Path.Length > 0) items.Add(it);
+                        }
+                        else if (parts.Length >= 7 && parts[0] == "V")
+                        {
+                            it.Video = true;
+                            it.Path = parts[1];
+                            long.TryParse(parts[2], out it.Size);
+                            double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out it.Mtime);
+                            double.TryParse(parts[4], NumberStyles.Float, CultureInfo.InvariantCulture, out it.Sec);
+                            int.TryParse(parts[5], out it.Width);
+                            int.TryParse(parts[6], out it.Height);
+                            if (it.Path.Length > 0) items.Add(it);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; items = null; }
+            finally
+            {
+                lock (_lock)
+                {
+                    if (items != null) _pending = items;
+                }
+                Interlocked.Exchange(ref _fetching, 0);
+            }
+            if (items == null)
+            {
+                _nextPoll = DateTime.Now.AddSeconds(60);
+                if ((DateTime.Now - _lastFailLog).TotalSeconds > 30.0)
+                {
+                    _lastFailLog = DateTime.Now;
+                    string eh = err == null ? "" : err.Replace('\n', ' ').Replace('\r', ' ');
+                    if (eh.Length > 160) eh = eh.Substring(0, 160);
+                    Log.Write("LAN ComfyUI cost scan fail: host=" + _host + " timeout=" + timedOut + " exit=" + exitCode + " outLen=" + (output == null ? 0 : output.Length) + " err=" + eh);
+                }
+            }
+        }
+    }
+
 
     // =====================================================================
     //  ComfyUI 视频产出统计：扫输出目录 + ffprobe 读时长/分辨率
     // =====================================================================
     internal sealed class VideoMeter
     {
+        private sealed class RemoteRec
+        {
+            public string Path = "";
+            public long Size;
+            public double Mtime, Sec, Cost;
+            public int W, H;
+            public string Day = "";
+        }
+
         private readonly string _dir;
         private readonly HashSet<string> _seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _imageSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, RemoteRec> _remoteVideos = new Dictionary<string, RemoteRec>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, RemoteRec> _remoteImages = new Dictionary<string, RemoteRec>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _remoteLock = new object();
+        private List<RemoteComfyItem> _remoteInbox = new List<RemoteComfyItem>();
         private DateTime _lastScan = DateTime.MinValue;
         private string _day = DateTime.Now.ToString("yyyy-MM-dd");
+        // 旧字段只记本地视频（与已有 video-tokens.txt / cost-ledger base 兼容）
         private int _todayCount, _totalCount;
         private double _todaySec, _totalSec, _todayCost, _totalCost;
+        // 本地图片
+        private int _imgTodayCount, _imgTotalCount;
+        private double _imgTodayCost, _imgTotalCost;
+        // 备机视频 / 图片
+        private int _rvTodayCount, _rvTotalCount, _riTodayCount, _riTotalCount;
+        private double _rvTodaySec, _rvTotalSec, _rvTodayCost, _rvTotalCost;
+        private double _riTodayCost, _riTotalCost;
         private bool _loaded, _dirty;
         private DateTime _lastSave = DateTime.MinValue;
 
-        public VideoMeter(string dir) { _dir = dir; }
+        public VideoMeter(string dir) { _dir = dir == null ? "" : dir; }
 
-        public int TodayCount { get { return _todayCount; } }
-        public int TotalCount { get { return _totalCount; } }
-        public double TodaySec { get { return _todaySec; } }
-        public double TotalSec { get { return _totalSec; } }
-        public double TodayCost { get { return _todayCost; } }
-        public double TotalCost { get { return _totalCost; } }
+        // 对外统一成"ComfyUI 媒体"口径：数量/费用含本地+备机、视频+图片；秒数只计视频。
+        public int TodayCount { get { return _todayCount + _imgTodayCount + _rvTodayCount + _riTodayCount; } }
+        public int TotalCount { get { return _totalCount + _imgTotalCount + _rvTotalCount + _riTotalCount; } }
+        public int TodayVideoCount { get { return _todayCount + _rvTodayCount; } }
+        public int TotalVideoCount { get { return _totalCount + _rvTotalCount; } }
+        public int TodayImageCount { get { return _imgTodayCount + _riTodayCount; } }
+        public int TotalImageCount { get { return _imgTotalCount + _riTotalCount; } }
+        public double TodaySec { get { return _todaySec + _rvTodaySec; } }
+        public double TotalSec { get { return _totalSec + _rvTotalSec; } }
+        public double TodayCost { get { return _todayCost + _imgTodayCost + _rvTodayCost + _riTodayCost; } }
+        public double TotalCost { get { return _totalCost + _imgTotalCost + _rvTotalCost + _riTotalCost; } }
 
         private static string StatePath { get { return Path.Combine(AppPaths.DataDir, "video-tokens.txt"); } }
 
+        private static bool IsVideoExt(string ext)
+        {
+            return ext == ".mp4" || ext == ".webm" || ext == ".mkv" || ext == ".mov" || ext == ".m4v";
+        }
+
+        private static bool IsImageExt(string ext)
+        {
+            return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp";
+        }
+
+        public void EnqueueRemote(List<RemoteComfyItem> items)
+        {
+            if (items == null || items.Count == 0) return;
+            lock (_remoteLock)
+            {
+                if (_remoteInbox.Count == 0) _remoteInbox = items;
+                else _remoteInbox.AddRange(items);
+            }
+        }
+
         public void Poll()
         {
-            if (string.IsNullOrEmpty(_dir)) return;
             DateTime now = DateTime.Now;
             if (!_loaded) { Load(); _loaded = true; }
             RollDay(now);
-            if ((now - _lastScan).TotalSeconds < 20) return;
-            _lastScan = now;
+            DrainRemote();
+            if (!string.IsNullOrEmpty(_dir) && (now - _lastScan).TotalSeconds >= 20)
+            {
+                _lastScan = now;
+                try
+                {
+                    if (Directory.Exists(_dir))
+                    {
+                        foreach (string f in Directory.GetFiles(_dir, "*.*", SearchOption.AllDirectories))
+                        {
+                            string ext = Path.GetExtension(f).ToLowerInvariant();
+                            if (IsVideoExt(ext))
+                            {
+                                if (_seen.Contains(f)) continue;
+                                try
+                                {
+                                    FileInfo fi = new FileInfo(f);
+                                    if ((now - fi.LastWriteTime).TotalSeconds < 2) continue; // 仍在写入，等下一轮
+                                }
+                                catch { continue; }
+                                double sec = 0; int vw = 0; int h = 0;
+                                Probe(f, out sec, out vw, out h);
+                                if (sec <= 0.05) continue; // 探测失败不写 seen，下一轮重试，避免永久漏算
+                                _seen.Add(f);
+                                double cost = sec * Price.VideoRate(vw, h);
+                                _todayCount++; _totalCount++;
+                                _todaySec += sec; _totalSec += sec;
+                                _todayCost += cost; _totalCost += cost;
+                                _dirty = true;
+                            }
+                            else if (IsImageExt(ext))
+                            {
+                                if (_imageSeen.Contains(f)) continue;
+                                string day;
+                                try { day = File.GetLastWriteTime(f).ToString("yyyy-MM-dd"); } catch { day = _day; }
+                                _imageSeen.Add(f);
+                                double cost = Price.ImageRate;
+                                _imgTotalCount++; _imgTotalCost += cost;
+                                if (day == _day) { _imgTodayCount++; _imgTodayCost += cost; }
+                                _dirty = true;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            if (_dirty && (now - _lastSave).TotalSeconds >= 10) Save();
+        }
 
+        private void DrainRemote()
+        {
+            List<RemoteComfyItem> incoming = null;
+            lock (_remoteLock)
+            {
+                if (_remoteInbox.Count > 0) { incoming = _remoteInbox; _remoteInbox = new List<RemoteComfyItem>(); }
+            }
+            if (incoming != null) ApplyRemote(incoming);
+        }
+
+        private static string MediaDay(double mtime)
+        {
             try
             {
-                if (!Directory.Exists(_dir)) return;
-                foreach (string f in Directory.GetFiles(_dir, "*.*", SearchOption.AllDirectories))
+                if (mtime > 0) return DateTimeOffset.FromUnixTimeSeconds((long)Math.Floor(mtime)).ToLocalTime().ToString("yyyy-MM-dd");
+            }
+            catch { }
+            return DateTime.Now.ToString("yyyy-MM-dd");
+        }
+
+        private void Unrecord(RemoteRec r, bool video)
+        {
+            if (r == null) return;
+            if (video)
+            {
+                _rvTotalCount = Math.Max(0, _rvTotalCount - 1);
+                _rvTotalSec = Math.Max(0, _rvTotalSec - r.Sec);
+                _rvTotalCost = Math.Max(0, _rvTotalCost - r.Cost);
+                if (r.Day == _day)
                 {
-                    string ext = Path.GetExtension(f).ToLowerInvariant();
-                    if (ext != ".mp4" && ext != ".webm" && ext != ".mkv") continue;
-                    string key = f;
-                    if (_seen.Contains(key)) continue;
+                    _rvTodayCount = Math.Max(0, _rvTodayCount - 1);
+                    _rvTodaySec = Math.Max(0, _rvTodaySec - r.Sec);
+                    _rvTodayCost = Math.Max(0, _rvTodayCost - r.Cost);
+                }
+            }
+            else
+            {
+                _riTotalCount = Math.Max(0, _riTotalCount - 1);
+                _riTotalCost = Math.Max(0, _riTotalCost - r.Cost);
+                if (r.Day == _day)
+                {
+                    _riTodayCount = Math.Max(0, _riTodayCount - 1);
+                    _riTodayCost = Math.Max(0, _riTodayCost - r.Cost);
+                }
+            }
+        }
 
-                    _seen.Add(key);
-                    double sec = 0; int vw = 0; int h = 0;
-                    Probe(f, out sec, out vw, out h);
-
-                    double cost = sec * Price.VideoRate(vw, h);
-                    _todayCount++; _totalCount++;
-                    _todaySec += sec; _totalSec += sec;
-                    _todayCost += cost; _totalCost += cost;
+        private void ApplyRemote(List<RemoteComfyItem> items)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                RemoteComfyItem it = items[i];
+                if (it == null || string.IsNullOrEmpty(it.Path)) continue;
+                string day = MediaDay(it.Mtime);
+                if (it.Video)
+                {
+                    if (it.Sec <= 0.05 || it.Width <= 0 || it.Height <= 0) continue; // 元数据未探到，下次扫描重试
+                    double cost = it.Sec * Price.VideoRate(it.Width, it.Height);
+                    RemoteRec old;
+                    if (_remoteVideos.TryGetValue(it.Path, out old))
+                    {
+                        if (old.Size == it.Size && Math.Abs(old.Mtime - it.Mtime) < 0.5) continue;
+                        Unrecord(old, true);
+                    }
+                    RemoteRec rec = new RemoteRec();
+                    rec.Path = it.Path; rec.Size = it.Size; rec.Mtime = it.Mtime; rec.Sec = it.Sec;
+                    rec.W = it.Width; rec.H = it.Height; rec.Cost = cost; rec.Day = day;
+                    _remoteVideos[it.Path] = rec;
+                    _rvTotalCount++; _rvTotalSec += it.Sec; _rvTotalCost += cost;
+                    if (day == _day) { _rvTodayCount++; _rvTodaySec += it.Sec; _rvTodayCost += cost; }
+                    _dirty = true;
+                }
+                else
+                {
+                    double cost = Price.ImageRate;
+                    RemoteRec old;
+                    if (_remoteImages.TryGetValue(it.Path, out old))
+                    {
+                        if (old.Size == it.Size && Math.Abs(old.Mtime - it.Mtime) < 0.5) continue;
+                        Unrecord(old, false);
+                    }
+                    RemoteRec rec = new RemoteRec();
+                    rec.Path = it.Path; rec.Size = it.Size; rec.Mtime = it.Mtime; rec.Cost = cost; rec.Day = day;
+                    _remoteImages[it.Path] = rec;
+                    _riTotalCount++; _riTotalCost += cost;
+                    if (day == _day) { _riTodayCount++; _riTodayCost += cost; }
                     _dirty = true;
                 }
             }
-            catch { }
-
-            if (_dirty && (now - _lastSave).TotalSeconds >= 10) Save();
         }
 
         private static void Probe(string path, out double sec, out int width, out int height)
@@ -3719,6 +4548,9 @@ namespace FloatMonitor
             if (d == _day) return;
             _day = d;
             _todayCount = 0; _todaySec = 0; _todayCost = 0;
+            _imgTodayCount = 0; _imgTodayCost = 0;
+            _rvTodayCount = 0; _rvTodaySec = 0; _rvTodayCost = 0;
+            _riTodayCount = 0; _riTodayCost = 0;
             _dirty = true;
         }
 
@@ -3730,6 +4562,39 @@ namespace FloatMonitor
                 foreach (string raw in File.ReadAllLines(StatePath, Encoding.UTF8))
                 {
                     if (raw.StartsWith("file\t", StringComparison.Ordinal)) { _seen.Add(raw.Substring(5)); continue; }
+                    if (raw.StartsWith("img\t", StringComparison.Ordinal)) { _imageSeen.Add(raw.Substring(4)); continue; }
+                    if (raw.StartsWith("rv\t", StringComparison.Ordinal))
+                    {
+                        string[] p = raw.Split('\t');
+                        if (p.Length >= 9)
+                        {
+                            RemoteRec r = new RemoteRec();
+                            r.Path = p[1];
+                            long.TryParse(p[2], out r.Size);
+                            double.TryParse(p[3], NumberStyles.Float, CultureInfo.InvariantCulture, out r.Mtime);
+                            double.TryParse(p[4], NumberStyles.Float, CultureInfo.InvariantCulture, out r.Sec);
+                            int.TryParse(p[5], out r.W); int.TryParse(p[6], out r.H);
+                            double.TryParse(p[7], NumberStyles.Float, CultureInfo.InvariantCulture, out r.Cost);
+                            r.Day = p[8];
+                            if (r.Path.Length > 0) _remoteVideos[r.Path] = r;
+                        }
+                        continue;
+                    }
+                    if (raw.StartsWith("ri\t", StringComparison.Ordinal))
+                    {
+                        string[] p = raw.Split('\t');
+                        if (p.Length >= 6)
+                        {
+                            RemoteRec r = new RemoteRec();
+                            r.Path = p[1];
+                            long.TryParse(p[2], out r.Size);
+                            double.TryParse(p[3], NumberStyles.Float, CultureInfo.InvariantCulture, out r.Mtime);
+                            double.TryParse(p[4], NumberStyles.Float, CultureInfo.InvariantCulture, out r.Cost);
+                            r.Day = p[5];
+                            if (r.Path.Length > 0) _remoteImages[r.Path] = r;
+                        }
+                        continue;
+                    }
                     int eq = raw.IndexOf('=');
                     if (eq <= 0) continue;
                     string k = raw.Substring(0, eq), v = raw.Substring(eq + 1);
@@ -3742,6 +4607,20 @@ namespace FloatMonitor
                         case "total_sec": ParseD(v, out _totalSec); break;
                         case "today_cost": ParseD(v, out _todayCost); break;
                         case "total_cost": ParseD(v, out _totalCost); break;
+                        case "img_today_count": int.TryParse(v, out _imgTodayCount); break;
+                        case "img_total_count": int.TryParse(v, out _imgTotalCount); break;
+                        case "img_today_cost": ParseD(v, out _imgTodayCost); break;
+                        case "img_total_cost": ParseD(v, out _imgTotalCost); break;
+                        case "rv_today_count": int.TryParse(v, out _rvTodayCount); break;
+                        case "rv_total_count": int.TryParse(v, out _rvTotalCount); break;
+                        case "rv_today_sec": ParseD(v, out _rvTodaySec); break;
+                        case "rv_total_sec": ParseD(v, out _rvTotalSec); break;
+                        case "rv_today_cost": ParseD(v, out _rvTodayCost); break;
+                        case "rv_total_cost": ParseD(v, out _rvTotalCost); break;
+                        case "ri_today_count": int.TryParse(v, out _riTodayCount); break;
+                        case "ri_total_count": int.TryParse(v, out _riTotalCount); break;
+                        case "ri_today_cost": ParseD(v, out _riTodayCost); break;
+                        case "ri_total_cost": ParseD(v, out _riTotalCost); break;
                     }
                 }
             }
@@ -3768,7 +4647,36 @@ namespace FloatMonitor
                 sb.AppendLine("total_sec=" + _totalSec.ToString("0.0", CultureInfo.InvariantCulture));
                 sb.AppendLine("today_cost=" + _todayCost.ToString("0.0000", CultureInfo.InvariantCulture));
                 sb.AppendLine("total_cost=" + _totalCost.ToString("0.0000", CultureInfo.InvariantCulture));
+                sb.AppendLine("img_today_count=" + _imgTodayCount);
+                sb.AppendLine("img_total_count=" + _imgTotalCount);
+                sb.AppendLine("img_today_cost=" + _imgTodayCost.ToString("0.000000", CultureInfo.InvariantCulture));
+                sb.AppendLine("img_total_cost=" + _imgTotalCost.ToString("0.000000", CultureInfo.InvariantCulture));
+                sb.AppendLine("rv_today_count=" + _rvTodayCount);
+                sb.AppendLine("rv_total_count=" + _rvTotalCount);
+                sb.AppendLine("rv_today_sec=" + _rvTodaySec.ToString("0.000", CultureInfo.InvariantCulture));
+                sb.AppendLine("rv_total_sec=" + _rvTotalSec.ToString("0.000", CultureInfo.InvariantCulture));
+                sb.AppendLine("rv_today_cost=" + _rvTodayCost.ToString("0.000000", CultureInfo.InvariantCulture));
+                sb.AppendLine("rv_total_cost=" + _rvTotalCost.ToString("0.000000", CultureInfo.InvariantCulture));
+                sb.AppendLine("ri_today_count=" + _riTodayCount);
+                sb.AppendLine("ri_total_count=" + _riTotalCount);
+                sb.AppendLine("ri_today_cost=" + _riTodayCost.ToString("0.000000", CultureInfo.InvariantCulture));
+                sb.AppendLine("ri_total_cost=" + _riTotalCost.ToString("0.000000", CultureInfo.InvariantCulture));
                 foreach (string f in _seen) sb.AppendLine("file\t" + f);
+                foreach (string f in _imageSeen) sb.AppendLine("img\t" + f);
+                foreach (RemoteRec r in _remoteVideos.Values)
+                {
+                    sb.AppendLine("rv\t" + r.Path + "\t" + r.Size.ToString(CultureInfo.InvariantCulture) +
+                        "\t" + r.Mtime.ToString("0.000", CultureInfo.InvariantCulture) +
+                        "\t" + r.Sec.ToString("0.000", CultureInfo.InvariantCulture) +
+                        "\t" + r.W + "\t" + r.H +
+                        "\t" + r.Cost.ToString("0.000000", CultureInfo.InvariantCulture) + "\t" + r.Day);
+                }
+                foreach (RemoteRec r in _remoteImages.Values)
+                {
+                    sb.AppendLine("ri\t" + r.Path + "\t" + r.Size.ToString(CultureInfo.InvariantCulture) +
+                        "\t" + r.Mtime.ToString("0.000", CultureInfo.InvariantCulture) +
+                        "\t" + r.Cost.ToString("0.000000", CultureInfo.InvariantCulture) + "\t" + r.Day);
+                }
                 File.WriteAllText(StatePath, sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -3993,10 +4901,10 @@ namespace FloatMonitor
                 mr.Finish = Str(r, "finish");
                 _requests.Add(mr);
             }
-            if (_requests.Count > 400)
+            if (_requests.Count > 1500)
             {
                 _requests.Sort(delegate(MayaRequest a, MayaRequest b) { return a.Time.CompareTo(b.Time); });
-                _requests.RemoveRange(0, _requests.Count - 400);
+                _requests.RemoveRange(0, _requests.Count - 1500);
                 _reqKeys.Clear();
                 for (int i = 0; i < _requests.Count; i++)
                 {
@@ -5104,7 +6012,7 @@ print(json.dumps(out))
         private RouterQueueProbe _routerQueue;
         private StrataSessionProbe _lanSess;
         private LanGpuProbe _lanGpu;
-        private int _lanPollBusy, _lanSessPollBusy, _mayaPollBusy, _comfyPollBusy, _strataPollBusy, _routerPollBusy;
+        private int _lanPollBusy, _lanSessPollBusy, _mayaPollBusy, _comfyPollBusy, _strataPollBusy, _routerPollBusy, _videoPollBusy;
         private struct PhaseSample { public DateTime T; public int Phase; }
         private readonly List<PhaseSample> _phaseHist = new List<PhaseSample>();
         private DateTime _lastSlowLog = DateTime.MinValue;
@@ -5159,6 +6067,9 @@ print(json.dumps(out))
         /// <summary>局域网 Strata 地址（形如 http://192.168.1.10:8080），空则不监控</summary>
         public string LanUrl = "";
         public string LanKey = "";
+        public string LanComfyOut = "";
+        public string LanFfprobe = "";
+        private RemoteComfyProbe _remoteComfy;
         /// <summary>本地 DeepSeek 模型（Delta serve_ds41）地址，空则不监控</summary>
         public string MayaUrl = "http://127.0.0.1:8180";
         /// <summary>路由器排队信息地址（/_router/queue）</summary>
@@ -5387,13 +6298,32 @@ print(json.dumps(out))
 
             try
             {
+                if (_video != null && _remoteComfy == null && !string.IsNullOrEmpty(LanUrl) && !string.IsNullOrEmpty(LanComfyOut))
+                    _remoteComfy = new RemoteComfyProbe(LanUrl, LanComfyOut, LanFfprobe);
+                if (_remoteComfy != null && _video != null)
+                {
+                    _remoteComfy.Poll();
+                    List<RemoteComfyItem> rem = _remoteComfy.TakePending();
+                    if (rem != null) _video.EnqueueRemote(rem);
+                }
                 s.VidTodayCount = _video != null ? _video.TodayCount : 0;
                 s.VidTotalCount = _video != null ? _video.TotalCount : 0;
+                s.VidTodayVideos = _video != null ? _video.TodayVideoCount : 0;
+                s.VidTotalVideos = _video != null ? _video.TotalVideoCount : 0;
+                s.VidTodayImages = _video != null ? _video.TodayImageCount : 0;
+                s.VidTotalImages = _video != null ? _video.TotalImageCount : 0;
                 s.VidTodaySec = _video != null ? _video.TodaySec : 0;
                 s.VidTotalSec = _video != null ? _video.TotalSec : 0;
                 s.VidTodayCost = _video != null ? _video.TodayCost : 0;
                 s.VidTotalCost = _video != null ? _video.TotalCost : 0;
-                if (_video != null) _video.Poll();
+                if (_video != null && Interlocked.CompareExchange(ref _videoPollBusy, 1, 0) == 0)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try { _video.Poll(); } catch { }
+                        finally { Interlocked.Exchange(ref _videoPollBusy, 0); }
+                    });
+                }
                 StageCheck(st, ref sl, "video");
 
                 s.LanEnabled = _lan != null;
@@ -5434,7 +6364,7 @@ print(json.dumps(out))
 
             try
             {
-                CostLedger.SyncCosts(s.TokCostTotal, s.LanCostTotal, s.MayaCostTotal, s.VidTotalCost);
+                CostLedger.SyncCosts(s.TokCostTotal, s.LanCostTotal, s.MayaCostTotal, s.VidTotalCost, s.VidTodayCost);
                 s.TokCostTotal = CostLedger.LocalTotal;
                 s.TokCostToday = CostLedger.LocalToday;
                 s.LanCostTotal = CostLedger.LanTotal;
@@ -5443,6 +6373,14 @@ print(json.dumps(out))
                 s.MayaCostToday = CostLedger.MayaToday;
                 s.VidTotalCost = CostLedger.VideoTotal;
                 s.VidTodayCost = CostLedger.VideoToday;
+            }
+            catch { }
+
+            try
+            {
+                double epochNow = Epoch(s.Time);
+                ActivityHistory.Observe("maya", s.MayaEnabled && s.MayaUp && s.MayaBusy, epochNow);
+                ActivityHistory.Observe("lan", _lanSess != null && _lanSess.Up && _lanSess.Busy, epochNow);
             }
             catch { }
 
@@ -5876,6 +6814,16 @@ print(json.dumps(out))
             double winSpan = SessionMath.NormalizeSpan((int)Math.Round(SessionWindowSec));
             List<SessionSeg> merged;
             double occ = ComputeMerged(occLanes, nowEpoch, winSpan, out merged);
+            // 服务端请求历史有限，12h/24h 窗口用本地持久化忙闲区间补齐较早部分。
+            if (d.Source == "maya" || d.Source == "lan")
+            {
+                List<SessionSeg> hist = ActivityHistory.GetSegments(d.Source, nowEpoch - winSpan, nowEpoch);
+                if (hist.Count > 0)
+                {
+                    merged = ActivityHistory.MergeWithDetailed(merged, hist, nowEpoch - winSpan, nowEpoch);
+                    occ = ActivityHistory.UnionFraction(merged, winSpan);
+                }
+            }
             b.Merged = merged;
             b.Occupancy = occ;
             all.AddRange(served);
@@ -6202,6 +7150,7 @@ print(json.dumps(out))
             try { _comfy.Dispose(); } catch { }
             try { if (_lan != null) _lan.Flush(); } catch { }
             try { if (_maya != null) _maya.Flush(); } catch { }
+            try { ActivityHistory.CloseAll(Epoch(DateTime.Now)); } catch { }
             try { CostLedger.Flush(); } catch { }
         }
     }
@@ -6224,6 +7173,8 @@ print(json.dumps(out))
         public bool ShowComfy = true;
         public string LanStrata = "";
         public string LanKey = "";
+        public string LanComfyOut = "";
+        public string LanFfprobe = "";
         public string MayaUrl = "http://127.0.0.1:8180";
         public string RouterQueueUrl = "http://127.0.0.1:18080/_router/queue";
         public string ComfyOut = "";
@@ -6276,6 +7227,8 @@ print(json.dumps(out))
                             case "comfy": s.ShowComfy = v == "1"; break;
                             case "lanstrata": s.LanStrata = v; break;
                             case "lankey": s.LanKey = v; break;
+                            case "lancomfyout": s.LanComfyOut = v; break;
+                            case "lanffprobe": s.LanFfprobe = v; break;
                             case "mayaurl": s.MayaUrl = v; break;
                             case "routerqueue": s.RouterQueueUrl = v; break;
                             case "comfyout": s.ComfyOut = v; break;
@@ -6311,6 +7264,8 @@ print(json.dumps(out))
                 sb.AppendLine("comfy=" + (ShowComfy ? "1" : "0"));
                 sb.AppendLine("lanstrata=" + LanStrata);
                 sb.AppendLine("lankey=" + LanKey);
+                sb.AppendLine("lancomfyout=" + LanComfyOut);
+                sb.AppendLine("lanffprobe=" + LanFfprobe);
                 sb.AppendLine("mayaurl=" + MayaUrl);
                 sb.AppendLine("routerqueue=" + RouterQueueUrl);
                 sb.AppendLine("comfyout=" + ComfyOut);
@@ -6712,6 +7667,8 @@ print(json.dumps(out))
             _lanUrl = _settings.LanStrata == null ? "" : _settings.LanStrata.Trim();
             _sampler.LanUrl = _lanUrl;
             _sampler.LanKey = _settings.LanKey == null ? "" : _settings.LanKey.Trim();
+            _sampler.LanComfyOut = _settings.LanComfyOut == null ? "" : _settings.LanComfyOut.Trim();
+            _sampler.LanFfprobe = _settings.LanFfprobe == null ? "" : _settings.LanFfprobe.Trim();
             _mayaUrl = _settings.MayaUrl == null ? "" : _settings.MayaUrl.Trim();
             _sampler.MayaUrl = _mayaUrl;
             _sampler.RouterQueueUrl = string.IsNullOrEmpty(_settings.RouterQueueUrl)
@@ -8209,7 +9166,10 @@ print(json.dumps(out))
         {
             if (!s.MayaUp) return "未运行";
             if (!s.MayaBusy)
+            {
+                if (s.MayaQueued > 0 || s.MayaState == "queued") return "排队中";
                 return s.MayaState == "unloaded" ? "未加载" : "空闲";
+            }
             if (s.MayaState == "reading" || s.MayaPhase == "reading the prompt") return "读取提示";
             if (!string.IsNullOrEmpty(s.MayaPhase))
             {
@@ -8237,12 +9197,13 @@ print(json.dumps(out))
 
             bool reading = s.MayaUp && s.MayaBusy && (s.MayaState == "reading" || s.MayaPhase == "reading the prompt");
             bool generating = s.MayaUp && s.MayaBusy && !reading;
+            bool queuedOnly = s.MayaUp && !s.MayaBusy && (s.MayaState == "queued" || s.MayaQueued > 0);
             double speed = generating ? s.MayaTokPerS : (reading ? s.MayaPrefillTokPerS : 0);
 
             // 右上角：状态点 + 状态 + 实时速度
             string stateTxt = MayaStateLabel(s);
             Color accent = !s.MayaUp ? Color.FromArgb(150, 120, 120)
-                : (reading ? Theme.Cpu : (generating ? Theme.Strata : Color.FromArgb(120, 205, 165)));
+                : (reading ? Theme.Cpu : (generating ? Theme.Strata : (queuedOnly ? Color.FromArgb(255, 209, 102) : Color.FromArgb(120, 205, 165))));
             string num = speed >= 0.5 ? RateText(speed) : "";
             string unit = num.Length > 0 ? "tok/s" : "";
             float stW = Theme.Measure(g, stateTxt, Theme.FSub);
@@ -8257,7 +9218,7 @@ print(json.dumps(out))
             using (SolidBrush dot = new SolidBrush(accent))
                 g.FillEllipse(dot, dotX, y + 5f, 6f, 6f);
 
-            Theme.Text(g, stateTxt, Theme.FSub, s.MayaUp ? (s.MayaBusy ? accent : Theme.TextSub) : Color.FromArgb(170, 130, 130), startX, y + 3f);
+            Theme.Text(g, stateTxt, Theme.FSub, s.MayaUp ? ((s.MayaBusy || queuedOnly) ? accent : Theme.TextSub) : Color.FromArgb(170, 130, 130), startX, y + 3f);
             if (num.Length > 0)
             {
                 Theme.Text(g, num, Theme.FSubBold, accent, startX + stW + 10f, y + 1f);
@@ -8343,7 +9304,7 @@ print(json.dumps(out))
                 }
                 else
                 {
-                    r1.Add(Theme.M(s.MayaQueued > 0 ? "队列" : "待命中"));
+                    r1.Add(Theme.M(s.MayaQueued > 0 ? "队列" : (queuedOnly ? "准备中" : "待命中")));
                     if (s.MayaQueued > 0)
                     {
                         r1.Add(Theme.G(6));
@@ -8449,8 +9410,8 @@ print(json.dumps(out))
                 float sw = (float)((b - a) / span) * w;
                 if (sw < 1.2f) sw = 1.2f;
                 if (sx + sw > x + w) sw = x + w - sx;
-                Color sc = seg.Phase == "prefill" ? Theme.Cpu
-                    : seg.Phase == "decode" ? Color.FromArgb(255, 180, 84)
+                Color sc = (seg.Phase == "prefill" || seg.Phase == "reading") ? Theme.Cpu
+                    : (seg.Phase == "decode" || seg.Phase == "generating" || seg.Phase == "busy") ? Color.FromArgb(255, 180, 84)
                     : Color.FromArgb(110, 120, 135);
                 Theme.FillRound(g, new RectangleF(sx, y, sw, h), Math.Min(2f, h / 2f), sc);
             }
@@ -8607,6 +9568,12 @@ print(json.dumps(out))
                 speed = b.Reading ? b.PrefillTokPerS : b.TokPerS;
                 accent = b.Reading ? Theme.Cpu : Color.FromArgb(255, 180, 84);
             }
+            else if (b.State == "queued" || b.Queued > 0)
+            {
+                // 请求已到但生成还没开始（例如重启后的懒加载准备阶段）：显示排队中，而不是空闲。
+                stateTxt = "排队中";
+                accent = Color.FromArgb(255, 209, 102);
+            }
             else
             {
                 stateTxt = b.State == "unloaded" ? "未加载" : "空闲";
@@ -8684,9 +9651,13 @@ print(json.dumps(out))
                     }
                 }
             }
+            else if (b.State == "queued" || b.Queued > 0)
+            {
+                live.Add(Theme.M(b.Queued > 0 ? "队列 " + b.Queued : "等待开始"));
+            }
             else
             {
-                live.Add(Theme.M(b.Queued > 0 ? "队列 " + b.Queued : "待命中"));
+                live.Add(Theme.M("待命中"));
             }
             Theme.RichLeft(g, live.ToArray(), ix, y + 51f);
 
@@ -8750,22 +9721,25 @@ print(json.dumps(out))
             if (showLan && s.SessLanB.Up) { anyUp = true; if (s.SessLanB.Busy) { busyCount++; anyReading |= s.SessLanB.Reading; } }
             if (showMaya && s.SessMayaB.Up) { anyUp = true; if (s.SessMayaB.Busy) { busyCount++; anyReading |= s.SessMayaB.Reading; } }
             int q = _showSess ? s.SessQueueCount : 0;
+            int qh = q;
+            if (qh == 0 && showMaya && s.SessMayaB.Up && s.SessMayaB.Queued > 0)
+                qh = (int)Math.Min(999, s.SessMayaB.Queued);
 
             string st;
             Color dotC;
-            if (!anyUp && busyCount == 0 && q == 0)
+            if (!anyUp && busyCount == 0 && qh == 0)
             {
                 st = "离线";
                 dotC = Color.FromArgb(150, 120, 120);
             }
             else if (busyCount > 0)
             {
-                st = "运行 " + busyCount + (q > 0 ? " · 排队 " + q : "");
+                st = "运行 " + busyCount + (qh > 0 ? " · 排队 " + qh : "");
                 dotC = anyReading ? Theme.Cpu : Color.FromArgb(255, 180, 84);
             }
-            else if (q > 0)
+            else if (qh > 0)
             {
-                st = "排队 " + q;
+                st = "排队 " + qh;
                 dotC = Color.FromArgb(255, 209, 102);
             }
             else
@@ -8865,9 +9839,9 @@ print(json.dumps(out))
                 float fy = lanesTop + 134f;
                 SessionBackend prim = null;
                 string tag = "";
-                if (showMaya && s.SessMayaB.Up && s.SessMayaB.Busy) { prim = s.SessMayaB; tag = "Maya "; }
+                if (showMaya && s.SessMayaB.Up && s.SessMayaB.Busy) { prim = s.SessMayaB; tag = "DeepSeek "; }
                 else if (showLan && s.SessLanB.Up && s.SessLanB.Busy) { prim = s.SessLanB; tag = "备机 "; }
-                else if (showMaya && s.SessMayaB.Up) { prim = s.SessMayaB; tag = "Maya "; }
+                else if (showMaya && s.SessMayaB.Up) { prim = s.SessMayaB; tag = "DeepSeek "; }
                 else if (showLan && s.SessLanB.Up) { prim = s.SessLanB; tag = "备机 "; }
 
                 List<Theme.Seg> ft = new List<Theme.Seg>(24);
@@ -8930,6 +9904,15 @@ print(json.dumps(out))
                     {
                         ft.Add(Theme.G(10));
                         ft.Add(Theme.M("已跑 " + Fmt.Duration(prim.Elapsed)));
+                    }
+                }
+                else if (prim.Queued > 0 || prim.State == "queued")
+                {
+                    ft.Add(new Theme.Seg(tag + "排队中", true, 0f, Color.FromArgb(255, 209, 102)));
+                    if (prim.Queued > 0)
+                    {
+                        ft.Add(Theme.G(6));
+                        ft.Add(Theme.S("队列 " + prim.Queued));
                     }
                 }
                 else
@@ -9073,10 +10056,10 @@ print(json.dumps(out))
             SessionBackend prim = null;
             string tag = "";
             if (s.SessLocalB.Up && s.SessLocalB.Busy) prim = s.SessLocalB;
-            else if (s.SessMayaB.Up && s.SessMayaB.Busy) { prim = s.SessMayaB; tag = "Maya "; }
+            else if (s.SessMayaB.Up && s.SessMayaB.Busy) { prim = s.SessMayaB; tag = "DeepSeek "; }
             else if (s.SessLanB.Up && s.SessLanB.Busy) { prim = s.SessLanB; tag = "备机 "; }
             else if (s.SessLocalB.Up) prim = s.SessLocalB;
-            else if (s.SessMayaB.Up) { prim = s.SessMayaB; tag = "Maya "; }
+            else if (s.SessMayaB.Up) { prim = s.SessMayaB; tag = "DeepSeek "; }
             else if (s.SessLanB.Up) { prim = s.SessLanB; tag = "备机 "; }
 
             List<Theme.Seg> ft = new List<Theme.Seg>(24);
@@ -9119,6 +10102,15 @@ print(json.dumps(out))
                 {
                     ft.Add(Theme.G(10));
                     ft.Add(Theme.M("已跑 " + Fmt.Duration(prim.Elapsed)));
+                }
+            }
+            else if (prim.Queued > 0 || prim.State == "queued")
+            {
+                ft.Add(new Theme.Seg(tag + "排队中", true, 0f, Color.FromArgb(255, 209, 102)));
+                if (prim.Queued > 0)
+                {
+                    ft.Add(Theme.G(6));
+                    ft.Add(Theme.S("队列 " + prim.Queued));
                 }
             }
             else
@@ -9266,13 +10258,15 @@ print(json.dumps(out))
 
         private void DrawVideoRow(Graphics g, float x, float y, Snapshot s)
         {
-            List<Theme.Seg> vs = new List<Theme.Seg>(12);
+            List<Theme.Seg> vs = new List<Theme.Seg>(14);
             vs.Add(Theme.M("视频"));
             vs.Add(Theme.G(6));
-            vs.Add(Theme.S(s.VidTotalCount.ToString("N0")));
+            vs.Add(Theme.S(s.VidTotalVideos.ToString("N0")));
             vs.Add(Theme.M(" 个 · "));
-            vs.Add(Theme.S(s.VidTotalSec.ToString("0.0")));
-            vs.Add(Theme.M(" 秒 · "));
+            vs.Add(Theme.M("图片"));
+            vs.Add(Theme.G(6));
+            vs.Add(Theme.S(s.VidTotalImages.ToString("N0")));
+            vs.Add(Theme.M(" 张 · "));
             vs.Add(Theme.C("¥" + s.VidTotalCost.ToString("0.00")));
             Theme.RichLeft(g, vs.ToArray(), x, y);
         }
@@ -9300,7 +10294,7 @@ print(json.dumps(out))
             segs.Add(Theme.G(6));
             segs.Add(Theme.C("¥" + (local + lan + maya).ToString("0.00")));
             segs.Add(Theme.G(14));
-            segs.Add(Theme.M("视频"));
+            segs.Add(Theme.M("ComfyUI"));
             segs.Add(Theme.G(6));
             segs.Add(Theme.C("¥" + video.ToString("0.00")));
             segs.Add(Theme.G(14));
@@ -9340,6 +10334,8 @@ print(json.dumps(out))
                 if (showLan && lb != null && lb.Up) { anyUp = true; if (lb.Busy) { busy++; anyReading |= lb.Reading; } }
                 if (showMaya && mb != null && mb.Up) { anyUp = true; if (mb.Busy) { busy++; anyReading |= mb.Reading; } }
                 int q = _showSess ? s.SessQueueCount : 0;
+                if (q == 0 && showMaya && mb != null && mb.Up && mb.Queued > 0)
+                    q = (int)Math.Min(999, mb.Queued);
                 string head;
                 Color hc;
                 if (busy > 0)
@@ -9556,6 +10552,13 @@ print(json.dumps(out))
                 }
                 dc = Theme.TextStrong;
             }
+            else if (mb != null && (s.MayaState == "queued" || s.MayaQueued > 0))
+            {
+                detail = "排队中" + (s.MayaQueued > 0 ? " " + s.MayaQueued : "");
+                pct = (float)mb.Occupancy;
+                accent = Color.FromArgb(255, 209, 102);
+                dc = Theme.TextStrong;
+            }
             else
             {
                 detail = s.MayaState == "unloaded" ? "未加载" : "空闲";
@@ -9646,7 +10649,7 @@ print(json.dumps(out))
             double today = Math.Round(CostLedger.LocalToday + CostLedger.LanToday + CostLedger.MayaToday + CostLedger.VideoToday, 2);
             Theme.Text(g, "费用合计", Theme.FCompact, Theme.TextLabel, x, y + 8f);
             Theme.TextRight(g, "¥" + all.ToString("0.00"), Theme.FCompactBig, Theme.CostColor, x + w, y);
-            string sub = "今日 ¥" + today.ToString("0.00") + " · 视频 ¥" + video.ToString("0.00");
+            string sub = "今日 ¥" + today.ToString("0.00") + " · ComfyUI ¥" + video.ToString("0.00");
             Theme.TextEllipsis(g, sub, Theme.FCompactDetail, Theme.TextMuted, x, y + 24f, w);
         }
 

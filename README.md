@@ -10,10 +10,13 @@
 
 - **本机硬件**：CPU / GPU / 显存 / 内存 / 磁盘 / 网络，核心占用、温度、功耗、风扇等信息。
 - **AI 服务与会话**：本机 DeepSeek 状态与进度；备机当前实际运行的 Strata / ComfyUI / Ollama / GPU 任务；
-  会话进度图与时间窗（10 分钟 / 1 小时 / 3 小时 / 24 小时）。
+  会话进度图与时间窗（10 分钟 / 1 小时 / 3 小时 / 12 小时 / 24 小时）。
+  本地 `activity-history.log` 持久化忙闲区间，并从硬件关键日志 / DSH 本地模型代理日志回填历史，
+  12h / 24h 忙碌占比不再受服务端仅保留最近 12~500 条请求的限制；单击上半区可循环切换档位。
 - **备机硬件**：通过 SSH 只读探测备机 GPU、CPU、内存、显存等资源。
-- **ComfyUI**：本地生成进度、队列、步骤与速度。
-- **费用统计**：文本（本机 / 备机 / DeepSeek）与视频费用，使用本地 append-only 费用账本
+- **ComfyUI**：本地生成进度、队列、步骤与速度；费用同时统计本机与备机 ComfyUI 产出的视频和图片。
+  视频按 Seedance 2.0 等价价（0.95 元/秒 @1280×720，按实际像素与时长折算），图片按约 0.2 元/张等价 API 价。
+- **费用统计**：文本（本机 / 备机 / DeepSeek）与 ComfyUI 媒体费用，使用本地 append-only 费用账本
   `cost-ledger.log`，界面总费用只读账本，历史记录不会被重启或界面更新重算。
 - **两种界面**：完整模式与迷你模式，迷你模式只显示各区块最主要的信息。
 - **本地日志**：运行日志、硬件关键日志和费用账本均保存在本机数据目录。
@@ -64,6 +67,8 @@ build.bat
 | `sessspan` | 会话进度图时间窗（秒） |
 | `lanstrata` | 备机 Strata 地址，如 `http://192.168.1.10:8080`，留空则不监控备机 |
 | `lankey` | 备机 API Key（敏感信息，请勿提交或分享） |
+| `lancomfyout` | 备机 ComfyUI 输出目录（多个用 `;` 分隔）；用于通过 SSH 只读统计备机视频/图片费用，留空则不计备机 |
+| `lanffprobe` | 备机 ffprobe 可执行文件路径（读取远程视频时长/分辨率） |
 | `mayaurl` | 本机 DeepSeek 地址，默认 `http://127.0.0.1:8180` |
 | `routerqueue` | 会话排队信息地址 |
 | `comfyout`, `comfylog` | ComfyUI 输出目录与日志路径 |
@@ -80,19 +85,26 @@ build.bat
 | `settings.ini` | 窗口位置、服务地址、密钥等私人配置 |
 | `*-tokens.txt` | 各计费组件的历史 token / 费用状态 |
 | `cost-ledger.log` | 本地规范费用账本（只追加，不改历史） |
+| `activity-history.log` | 忙闲历史区间（供 12h/24h 占用轨与忙碌占比使用） |
 | `strata-daily.csv` | 历史每日 token 汇总 |
 | `FloatMonitor.log`, `hardware.log` | 运行与硬件关键日志 |
 
 费用账本格式：
 
 ```text
-# base:  time|base|component|total|today|day
+# base: time|base|component|total|today|day
 # delta: time|delta|component|amount|day
+# hist: time|hist|component|amount|day
 ```
 
-首次启动会把各组件已有累计写为一次 `base`，之后只追加实际新增费用的 `delta`。
+首次启动会把各组件已有累计写为一次 `base`，之后只追加实际新增费用的 `delta`；
+`hist` 用于把新纳入统计的历史媒体（如首次接入的备机 ComfyUI 产出、本地历史图片）补录进累计，只增加总额，不推高“今日”费用。
+组件 `video` 的口径已扩展为 ComfyUI 媒体（本地+备机、视频+图片），历史 base 保持兼容。
 界面上的费用合计直接读取该账本，不会因为备机离线、任务切换、程序重启或界面改版而回退。
 
 ## 版本
 
+- **v1.0.1**（2026-12-26）：新增 12 小时时间窗；持久化并回填忙闲历史，修复 12h/24h 忙碌占比严重偏低；
+  ComfyUI 费用扩展为本地+备机、视频+图片完整统计（备机通过 SSH 只读扫描），历史补录不计入今日费用；
+  修复本地 DeepSeek 排队被显示为空闲、旧 `Maya` 标签、慢响应卡住轮询、本地视频扫描阻塞采样等问题。源码版本 1.0.1.0。
 - **v1.0.0**（2026-12-20）：整理仓库结构、脱敏默认配置、补充费用账本与迷你界面说明；源码版本 1.0.0.0。
