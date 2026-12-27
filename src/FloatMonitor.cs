@@ -25,9 +25,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("FloatMonitor")]
 [assembly: System.Reflection.AssemblyDescription("DESKTOP HARDWARE AND AI SERVICE MONITOR")]
-[assembly: System.Reflection.AssemblyVersion("1.0.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.6.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.6")]
+[assembly: System.Reflection.AssemblyVersion("1.0.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.7.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.7")]
 
 namespace FloatMonitor
 {
@@ -10274,7 +10274,27 @@ print(json.dumps(out))
                     string shownTitle = lane.Source == "lan" ? "◈ " + lane.Title : lane.Title;
                     Theme.TextEllipsis(g, shownTitle, Theme.FSmall,
                         lane.Active ? Theme.TextStrong : Theme.TextSub, x, ry, nameW - 2f);
-                    DrawSegTrack(g, lane.Segs, t0, t1, span, trkX, ry + 4f, trkW, 8f, Color.FromArgb(22, 30, 42));
+                    if (lane.Active)
+                    {
+                        // 活动会话行：显示真实任务进度填充（读词=预估已读比例，生成=Generated/MaxTokens）。
+                        // 以前这里也画 3 小时占用时间轴，当前请求只在最右端留下一个几像素的小刻度，整条看起来像一大段空白。
+                        Theme.FillRound(g, new RectangleF(trkX, ry + 4f, trkW, 8f), 4f, Color.FromArgb(22, 30, 42));
+                        double prg = lane.Progress;
+                        if (double.IsNaN(prg) || double.IsInfinity(prg)) prg = 0;
+                        if (prg < 0) prg = 0;
+                        if (prg > 1) prg = 1;
+                        if (prg > 0.001)
+                        {
+                            float fillW = Math.Max(4f, (float)(trkW * prg));
+                            if (fillW > trkW) fillW = trkW;
+                            Theme.FillRound(g, new RectangleF(trkX, ry + 4f, fillW, 8f), 4f, col);
+                        }
+                    }
+                    else
+                    {
+                        // 已完成会话行保留时间轴刻度，用来对照它发生在 3h/12h/24h 窗口的哪个位置。
+                        DrawSegTrack(g, lane.Segs, t0, t1, span, trkX, ry + 4f, trkW, 8f, Color.FromArgb(22, 30, 42));
+                    }
                     Theme.TextRight(g, state, Theme.FSmall, col, x + w, ry);
                 }
 
