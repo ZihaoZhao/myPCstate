@@ -25,9 +25,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("FloatMonitor")]
 [assembly: System.Reflection.AssemblyDescription("DESKTOP HARDWARE AND AI SERVICE MONITOR")]
-[assembly: System.Reflection.AssemblyVersion("1.0.7.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.7.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.7")]
+[assembly: System.Reflection.AssemblyVersion("1.0.8.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.8.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.8")]
 
 namespace FloatMonitor
 {
@@ -1589,6 +1589,7 @@ namespace FloatMonitor
         private static readonly List<ActInterval> _items = new List<ActInterval>();
         private static readonly Dictionary<string, bool> _live = new Dictionary<string, bool>();
         private static readonly Dictionary<string, double> _liveStart = new Dictionary<string, double>();
+        private static readonly Dictionary<string, double> _bootStart = new Dictionary<string, double>();
         private static readonly DateTime EpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         private static string _path;
         private static bool _inited;
@@ -1615,6 +1616,7 @@ namespace FloatMonitor
             _path = Path.Combine(AppPaths.DataDir, "activity-history.log");
             _live["maya"] = false; _live["lan"] = false;
             _liveStart["maya"] = 0; _liveStart["lan"] = 0;
+            _bootStart["maya"] = 0; _bootStart["lan"] = 0;
             LoadLocked();
             try { ImportHardwareLogsLocked(); } catch { }
             try { ImportProxyLogsLocked(); } catch { }
@@ -1698,24 +1700,39 @@ namespace FloatMonitor
             catch { }
         }
 
-        // 已有区间覆盖新区间 70% 以上就视为重复（硬件日志与代理日志只有 ~1 秒边界差）。
+        // 只追加已有区间没有覆盖到的部分。旧逻辑在新区间已有 70% 被覆盖时整段跳过，
+        // 导致“重启截断的区间”只补回一部分后，完整硬件区间因覆盖率 90%+ 被丢弃，前几十分钟仍是空白。
+        // 硬件/代理日志同一请求边界约有 1 秒差，已有区间两侧各容忍 0.75 秒，避免生成大量碎片。
         private static void AddIfNewLocked(string src, double start, double end, string phase)
         {
-            double dur = end - start;
-            if (dur < 0.35 || start <= 0 || end <= start) return;
-            double overlap = 0;
-            for (int i = 0; i < _items.Count; i++)
+            if (end - start < 0.35 || start <= 0 || end <= start) return;
+            List<double[]> rem = new List<double[]>();
+            rem.Add(new double[] { start, end });
+            for (int i = 0; i < _items.Count && rem.Count > 0; i++)
             {
                 ActInterval x = _items[i];
                 if (x.Source != src) continue;
-                double a = Math.Max(start, x.Start), b = Math.Min(end, x.End);
-                if (b > a) overlap += b - a;
+                double xs = x.Start - 0.75, xe = x.End + 0.75;
+                if (xe <= start || xs >= end) continue;
+                List<double[]> next = new List<double[]>();
+                for (int r = 0; r < rem.Count; r++)
+                {
+                    double a = rem[r][0], b = rem[r][1];
+                    if (xe <= a || xs >= b) { next.Add(rem[r]); continue; }
+                    if (xs > a) next.Add(new double[] { a, Math.Min(xs, b) });
+                    if (xe < b) next.Add(new double[] { Math.Max(xe, a), b });
+                }
+                rem = next;
             }
-            if (overlap > dur * 0.70) return;
-            ActInterval it = new ActInterval();
-            it.Source = src; it.Start = start; it.End = end; it.Phase = phase;
-            _items.Add(it);
-            AppendLocked(it);
+            for (int r = 0; r < rem.Count; r++)
+            {
+                double a = rem[r][0], b = rem[r][1];
+                if (b - a < 0.35) continue;
+                ActInterval it = new ActInterval();
+                it.Source = src; it.Start = a; it.End = b; it.Phase = phase;
+                _items.Add(it);
+                AppendLocked(it);
+            }
         }
 
         private static bool TryParseTimestamp(string line, out double epoch, out string rest)
@@ -1795,6 +1812,10 @@ namespace FloatMonitor
                     }
                 }
             }
+            // 启动时若日志显示模型仍在忙碌：记住真实开始时刻，等本进程第一次拿到有效状态后用它作为本轮起点，
+            // 避免强制重启（升级/部署）把忙碌区间的前半段永久丢掉。
+            if (localOpen && localStart > 0) _bootStart["maya"] = localStart;
+            if (lanOpen && lanStart > 0) _bootStart["lan"] = lanStart;
         }
 
         private static void ImportProxyLogsLocked()
@@ -1839,12 +1860,26 @@ namespace FloatMonitor
             }
         }
 
-        public static void Observe(string source, bool busy, double nowEpoch)
+        public static void Observe(string source, bool busy, double nowEpoch, bool serviceKnown)
         {
             if (source != "maya" && source != "lan") return;
+            if (!serviceKnown) return;   // 启动后尚未拿到第一份有效状态：不能当作空闲把区间截断
             lock (Sync)
             {
                 if (!_inited) InitLocked();
+                double boot = _bootStart.ContainsKey(source) ? _bootStart[source] : 0;
+                if (boot > 0)
+                {
+                    _bootStart[source] = 0;
+                    if (busy && boot < nowEpoch)
+                    {
+                        _live[source] = true;
+                        _liveStart[source] = boot;   // 补回重启前已经忙碌的部分
+                        return;
+                    }
+                    // 第一次有效状态已是空闲：模型在探活完成前就结束了；补到当前（误差最多一次启动延迟）。
+                    if (boot < nowEpoch && nowEpoch - boot < 1800) AddIfNewLocked(source, boot, nowEpoch, "busy");
+                }
                 bool active = _live.ContainsKey(source) && _live[source];
                 if (busy)
                 {
@@ -1893,6 +1928,17 @@ namespace FloatMonitor
                     seg.Start = Math.Max(x.Start, fromEpoch);
                     seg.End = Math.Min(x.End, toEpoch);
                     if (seg.End > seg.Start) list.Add(seg);
+                }
+                // 正在进行中的区间也立即参与轨道显示，不能等空闲落盘后才出现（否则重启后的前几分钟仍是一段空白）。
+                if (_live.ContainsKey(source) && _live[source] && _liveStart.ContainsKey(source) && _liveStart[source] > 0)
+                {
+                    double a = Math.Max(_liveStart[source], fromEpoch), b = toEpoch;
+                    if (b > a && a < toEpoch)
+                    {
+                        SessionSeg seg = new SessionSeg();
+                        seg.Phase = "busy"; seg.Start = a; seg.End = b;
+                        list.Add(seg);
+                    }
                 }
                 return list;
             }
@@ -3377,6 +3423,7 @@ namespace FloatMonitor
         private readonly List<double> _readSamplesDone = new List<double>();
         private readonly List<double> _readSamplesElapsed = new List<double>();
         private bool _isStrata;          // /metrics.engine 带 engine_kind/engine 字段：新版 Strata 引擎
+        private bool _hasStatus;         // 是否至少成功拿到过一次 /status（用于重启后补回忙碌区间起点）
         private int _failCount;          // 连续 /status 失败次数，短暂失败不清空活跃段
         private readonly object _metricsLock = new object();
         private bool _metricsFetching;   // 后台线程正在取 /metrics
@@ -3420,6 +3467,7 @@ namespace FloatMonitor
         public double Elapsed { get { return _elapsed; } }
         public double VramHit { get { return _vramHit; } }
         public bool IsStrata { get { return _isStrata; } }
+        public bool HasStatus { get { return _hasStatus; } }
         public string EngineLabel { get { return _isStrata ? "本机 Strata" : "本机 DeepSeek"; } }
         public string EngineShortLabel { get { return _isStrata ? "Strata" : "DeepSeek"; } }
         public long PromptRead { get { return _readDone; } }
@@ -3504,6 +3552,7 @@ namespace FloatMonitor
             {
                 _failCount = 0;
                 _up = true;
+                _hasStatus = true;
             }
             else
             {
@@ -4836,6 +4885,7 @@ for d in cfg['dirs']:
         private readonly string _key;
         private DateTime _lastPoll = DateTime.MinValue;
         private bool _up;
+        private bool _hasStatus;
         private string _state = "";
         private string _phase = "";
         private string _model = "";
@@ -4866,6 +4916,7 @@ for d in cfg['dirs']:
         }
 
         public bool Up { get { return _up; } }
+        public bool HasStatus { get { return _hasStatus; } }
         public bool Busy
         {
             get
@@ -4988,6 +5039,7 @@ for d in cfg['dirs']:
                         _hasHardware = false;
                     }
                     _up = true;
+                    _hasStatus = true;
                     bool lanReading = Busy && (_state == "reading" || _state == "prefill");
                     if (lanReading)
                     {
@@ -6672,8 +6724,8 @@ print(json.dumps(out))
             try
             {
                 double epochNow = Epoch(s.Time);
-                ActivityHistory.Observe("maya", s.MayaEnabled && s.MayaUp && s.MayaBusy, epochNow);
-                ActivityHistory.Observe("lan", _lanSess != null && _lanSess.Up && _lanSess.Busy, epochNow);
+                ActivityHistory.Observe("maya", s.MayaEnabled && s.MayaUp && s.MayaBusy, epochNow, _maya != null && _maya.HasStatus);
+                ActivityHistory.Observe("lan", _lanSess != null && _lanSess.Up && _lanSess.Busy, epochNow, _lanSess != null && _lanSess.HasStatus);
             }
             catch { }
 
