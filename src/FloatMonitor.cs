@@ -25,9 +25,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("FloatMonitor")]
 [assembly: System.Reflection.AssemblyDescription("DESKTOP HARDWARE AND AI SERVICE MONITOR")]
-[assembly: System.Reflection.AssemblyVersion("1.0.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.3.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.3")]
+[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.4")]
 
 namespace FloatMonitor
 {
@@ -9336,6 +9336,9 @@ print(json.dumps(out))
             if (!string.IsNullOrEmpty(s.MayaPhase))
             {
                 if (s.MayaPhase.StartsWith("writing a tool call", StringComparison.Ordinal)) return "调用工具";
+                // 旧 Delta 引擎在工具调用参数持续生成期间上报的是 tool call complete（日志里也是这个 phase），
+                // 以前它被落到“生成中”；同样归入“调用工具”，切回 Delta 时也能直接看出来。
+                if (s.MayaPhase.StartsWith("tool call", StringComparison.Ordinal)) return "调用工具";
                 if (s.MayaPhase == "thinking") return "思考中";
                 if (s.MayaPhase == "answering") return "回答中";
             }
