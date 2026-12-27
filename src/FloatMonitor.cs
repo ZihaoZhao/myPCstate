@@ -25,9 +25,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("FloatMonitor")]
 [assembly: System.Reflection.AssemblyDescription("DESKTOP HARDWARE AND AI SERVICE MONITOR")]
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
+[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.2")]
 
 namespace FloatMonitor
 {
@@ -364,6 +364,7 @@ namespace FloatMonitor
         public double PromptMs, DecodeMs;
         public long PromptTokens, Reused, OutputTokens, PromptTotal, PromptRead;
         public double DecodeTokS, HitRate;
+        public double FirstTokenS, WrapupMs, EngineGenerated, DraftsOffered, DraftsAccepted;
         public string Finish = "";
         public double End { get { return Time + Duration; } }
     }
@@ -697,6 +698,14 @@ namespace FloatMonitor
         public double MayaVramHit;
         public long MayaReadPrompt, MayaReadTotal;     // 读取提示阶段已读/总 token
         public double MayaReadingEta;                  // 读取提示预计还需秒数（0=未知）
+        public bool MayaIsStrata;                      // 8180 当前是否为 Strata 引擎（字段更丰富）
+        public string MayaEngineLabel = "本机 DeepSeek";
+        public string MayaShortLabel = "DeepSeek";
+        // 最近已完成请求的真实速度：decode_tok_s 为纯解码速度（不含读词/收尾），TTFT 为首字延迟
+        public double MayaLastDecodeTokS, MayaLastTtftS, MayaLastPromptMs, MayaLastDurationS;
+        public double MayaRecentDecodeMean, MayaRecentTtftMean, MayaDraftAcceptPct;
+        public long MayaLastOutputTokens;
+        public int MayaRecentCount;
 
         // 本地 DeepSeek 模型费用统计（与 Strata 同一价目表：按请求时刻峰谷单价增量入账）
         public long MayaPromptToday, MayaOutToday, MayaPromptTotal, MayaOutTotal, MayaReqToday;
@@ -3337,6 +3346,7 @@ namespace FloatMonitor
         private long _readDone, _readTotal;
         private double _readingEta;
         private bool _hasReadProgress;   // 本轮 live 是否真的带回了 prompt_read/prompt_total
+        private bool _isStrata;          // /metrics.engine 带 engine_kind/engine 字段：新版 Strata 引擎
         private int _failCount;          // 连续 /status 失败次数，短暂失败不清空活跃段
         private readonly object _metricsLock = new object();
         private bool _metricsFetching;   // 后台线程正在取 /metrics
@@ -3379,6 +3389,9 @@ namespace FloatMonitor
         public long PromptReused { get { return _promptReused; } }
         public double Elapsed { get { return _elapsed; } }
         public double VramHit { get { return _vramHit; } }
+        public bool IsStrata { get { return _isStrata; } }
+        public string EngineLabel { get { return _isStrata ? "本机 Strata" : "本机 DeepSeek"; } }
+        public string EngineShortLabel { get { return _isStrata ? "Strata" : "DeepSeek"; } }
         public long PromptRead { get { return _readDone; } }
         public long PromptReadTotal { get { return _readTotal; } }
         public double ReadingEta { get { return _readingEta; } }
@@ -3567,7 +3580,12 @@ namespace FloatMonitor
             {
                 object o;
                 Dictionary<string, object> engine = Sub(m, "engine");
-                if (engine != null) { string mm = Str(engine, "model"); if (mm.Length > 0) _model = mm; }
+                if (engine != null)
+                {
+                    string mm = Str(engine, "model"); if (mm.Length > 0) _model = mm;
+                    // 旧 Delta 的 engine 是 display_name/mode/version…；新版 Strata 额外给出 engine_kind / engine。
+                    _isStrata = engine.ContainsKey("engine_kind") || engine.ContainsKey("engine");
+                }
                 Dictionary<string, object> live = Sub(m, "live");
                 if (live != null)
                 {
@@ -3658,6 +3676,11 @@ namespace FloatMonitor
                 mr.PromptRead = LngOf(r, "prompt_read");
                 mr.DecodeTokS = DblOf(r, "decode_tok_s");
                 mr.HitRate = DblOf(r, "hit_rate");
+                mr.FirstTokenS = DblOf(r, "first_engine_token_s");
+                mr.WrapupMs = DblOf(r, "wrapup_ms");
+                mr.EngineGenerated = DblOf(r, "engine_generated");
+                mr.DraftsOffered = DblOf(r, "drafts_offered");
+                mr.DraftsAccepted = DblOf(r, "drafts_accepted");
                 mr.Finish = Str(r, "finish");
                 _requests.Add(mr);
             }
@@ -4898,6 +4921,11 @@ for d in cfg['dirs']:
                 mr.PromptRead = LngOf(r, "prompt_read");
                 mr.DecodeTokS = DblOf(r, "decode_tok_s");
                 mr.HitRate = DblOf(r, "hit_rate");
+                mr.FirstTokenS = DblOf(r, "first_engine_token_s");
+                mr.WrapupMs = DblOf(r, "wrapup_ms");
+                mr.EngineGenerated = DblOf(r, "engine_generated");
+                mr.DraftsOffered = DblOf(r, "drafts_offered");
+                mr.DraftsAccepted = DblOf(r, "drafts_accepted");
                 mr.Finish = Str(r, "finish");
                 _requests.Add(mr);
             }
@@ -6261,6 +6289,53 @@ print(json.dumps(out))
                     s.MayaReusedTotal = _maya.ReusedTotal;
                     s.MayaCostToday = _maya.CostToday;
                     s.MayaCostTotal = _maya.CostTotal;
+                    s.MayaIsStrata = _maya.IsStrata;
+                    s.MayaEngineLabel = _maya.EngineLabel;
+                    s.MayaShortLabel = _maya.EngineShortLabel;
+                    // 已完成请求的真实速度（Strata/Delta 新版 /metrics.requests 带 decode_tok_s、first_engine_token_s）
+                    try
+                    {
+                        List<MayaRequest> rq = _maya.Requests;
+                        if (rq != null && rq.Count > 0)
+                        {
+                            List<MayaRequest> ordered = new List<MayaRequest>();
+                            for (int i = 0; i < rq.Count; i++)
+                            {
+                                MayaRequest rr = rq[i];
+                                if (rr.Time > 0 && rr.Duration > 0 && rr.Finish != "cancel") ordered.Add(rr);
+                            }
+                            ordered.Sort(delegate(MayaRequest a, MayaRequest b) { return b.End.CompareTo(a.End); });
+                            int recentN = Math.Min(24, ordered.Count);
+                            double decSum = 0, ttftSum = 0, draftsOff = 0, draftsAcc = 0;
+                            int decN = 0, ttftN = 0;
+                            MayaRequest lastWithDecode = null;
+                            for (int i = 0; i < recentN; i++)
+                            {
+                                MayaRequest rr = ordered[i];
+                                if (rr.DecodeTokS > 0)
+                                {
+                                    decSum += rr.DecodeTokS; decN++;
+                                    if (lastWithDecode == null) lastWithDecode = rr;
+                                }
+                                if (rr.FirstTokenS > 0) { ttftSum += rr.FirstTokenS; ttftN++; }
+                                draftsOff += rr.DraftsOffered; draftsAcc += rr.DraftsAccepted;
+                            }
+                            MayaRequest last = lastWithDecode != null ? lastWithDecode : (ordered.Count > 0 ? ordered[0] : null);
+                            if (last != null)
+                            {
+                                s.MayaLastDecodeTokS = last.DecodeTokS;
+                                s.MayaLastTtftS = last.FirstTokenS;
+                                s.MayaLastPromptMs = last.PromptMs;
+                                s.MayaLastDurationS = last.Duration;
+                                s.MayaLastOutputTokens = last.OutputTokens;
+                            }
+                            s.MayaRecentCount = decN;
+                            s.MayaRecentDecodeMean = decN > 0 ? decSum / decN : 0;
+                            s.MayaRecentTtftMean = ttftN > 0 ? ttftSum / ttftN : 0;
+                            s.MayaDraftAcceptPct = draftsOff > 0 ? 100.0 * draftsAcc / draftsOff : 0;
+                        }
+                    }
+                    catch { }
                 }
             }
             catch { }
@@ -6798,6 +6873,13 @@ print(json.dumps(out))
                         lane.Title = _titles.MatchTokens(tokT, d.Provider);
                         if (lane.Title.Length == 0) lane.Title = FallbackReqTitle(r);
                         lane.StateText = "✓ " + Fmt.Duration(r.Duration);
+                        if (r.DecodeTokS >= 1)
+                        {
+                            string dsTxt = r.DecodeTokS >= 100
+                                ? ((int)Math.Round(r.DecodeTokS)).ToString()
+                                : r.DecodeTokS.ToString("0.0");
+                            lane.StateText += " · " + dsTxt + " tok/s";
+                        }
                         lane.Progress = 1.0;
                     }
                     AddCompletedSegs(lane, r);
@@ -6910,7 +6992,7 @@ print(json.dumps(out))
 
             BackendLive mayaD = new BackendLive();
             mayaD.Source = "maya";
-            mayaD.Label = "本机 DeepSeek";
+            mayaD.Label = s.MayaEngineLabel;
             mayaD.Model = s.MayaModel;
             mayaD.Provider = MayaProvider;
             mayaD.FallbackTitle = "本地会话";
@@ -9606,7 +9688,14 @@ print(json.dumps(out))
                         live.Add(Theme.M("/"));
                         AddTok(live, readTotal);
                     }
-                    else if (readTotal > 0)
+                    else if (b.PrefillTokPerS >= 1)
+                    {
+                        // 新版 Strata 不返回 prompt_read/prompt_total，但引擎会给出实际新增词的预填速度。
+                        live.Add(Theme.G(6));
+                        live.Add(Theme.S(RateText(b.PrefillTokPerS)));
+                        live.Add(Theme.M(" tok/s"));
+                    }
+                    else if (readTotal > 0 && !s.MayaIsStrata)
                     {
                         live.Add(Theme.G(6));
                         AddTok(live, readTotal);
@@ -9614,7 +9703,7 @@ print(json.dumps(out))
                     }
                     live.Add(Theme.G(12));
                     live.Add(Theme.M("已跑 " + Fmt.Duration(b.Elapsed)));
-                    if (b.ReadingEta > 0)
+                    if (b.ReadingEta > 0 && (!s.MayaIsStrata || b.ReadDone > 0))
                     {
                         live.Add(Theme.G(12));
                         live.Add(new Theme.Seg("还需≈" + (b.ReadingEta < 1 ? "<1 秒" : Fmt.Duration(b.ReadingEta)), true, 0f, Theme.TextLabel));
@@ -9635,14 +9724,31 @@ print(json.dumps(out))
                         live.Add(Theme.M("/"));
                         AddTok(live, b.MaxTokens);
                     }
-                    live.Add(Theme.G(12));
-                    live.Add(Theme.M("已跑 " + Fmt.Duration(b.Elapsed)));
-                    if (b.TokPerSMean > 0)
+                    if (b.Source == "maya" && s.MayaRecentDecodeMean > 0)
+                    {
+                        // 顶部 tok/s 是服务端 2 秒窗口瞬时解码速度；这里同时给出本单均值与近期已完成请求的纯解码均值。
+                        live.Add(Theme.G(12));
+                        if (b.TokPerSMean > 0)
+                        {
+                            live.Add(Theme.M("本单 "));
+                            live.Add(Theme.S(RateText(b.TokPerSMean)));
+                            live.Add(Theme.M(" · "));
+                        }
+                        live.Add(Theme.M("解码均 "));
+                        live.Add(Theme.S(RateText(s.MayaRecentDecodeMean)));
+                        live.Add(Theme.M(" tok/s"));
+                    }
+                    else
                     {
                         live.Add(Theme.G(12));
-                        live.Add(Theme.M("均值 "));
-                        live.Add(Theme.S(RateText(b.TokPerSMean)));
-                        live.Add(Theme.M(" tok/s"));
+                        live.Add(Theme.M("已跑 " + Fmt.Duration(b.Elapsed)));
+                        if (b.TokPerSMean > 0)
+                        {
+                            live.Add(Theme.G(12));
+                            live.Add(Theme.M("均值 "));
+                            live.Add(Theme.S(RateText(b.TokPerSMean)));
+                            live.Add(Theme.M(" tok/s"));
+                        }
                     }
                     if (b.Queued > 0)
                     {
@@ -9657,7 +9763,25 @@ print(json.dumps(out))
             }
             else
             {
-                live.Add(Theme.M("待命中"));
+                if (b.Source == "maya" && s.MayaRecentCount > 0 && s.MayaLastDecodeTokS > 0)
+                {
+                    // 请求完成后保留最近一次的真实解码速度与首字延迟，否则空闲时只剩 token 累计数，看不出模型快慢。
+                    live.Add(Theme.M("上次解码 "));
+                    live.Add(Theme.S(RateText(s.MayaLastDecodeTokS)));
+                    live.Add(Theme.M(" tok/s"));
+                    if (s.MayaLastTtftS > 0)
+                        live.Add(Theme.M(" · 首字 " + Fmt.Duration(s.MayaLastTtftS)));
+                    if (s.MayaRecentDecodeMean > 0)
+                    {
+                        live.Add(Theme.M(" · 近期均值 "));
+                        live.Add(Theme.S(RateText(s.MayaRecentDecodeMean)));
+                        live.Add(Theme.M(" tok/s"));
+                    }
+                }
+                else
+                {
+                    live.Add(Theme.M("待命中"));
+                }
             }
             Theme.RichLeft(g, live.ToArray(), ix, y + 51f);
 
@@ -9839,9 +9963,9 @@ print(json.dumps(out))
                 float fy = lanesTop + 134f;
                 SessionBackend prim = null;
                 string tag = "";
-                if (showMaya && s.SessMayaB.Up && s.SessMayaB.Busy) { prim = s.SessMayaB; tag = "DeepSeek "; }
+                if (showMaya && s.SessMayaB.Up && s.SessMayaB.Busy) { prim = s.SessMayaB; tag = s.MayaShortLabel + " "; }
                 else if (showLan && s.SessLanB.Up && s.SessLanB.Busy) { prim = s.SessLanB; tag = "备机 "; }
-                else if (showMaya && s.SessMayaB.Up) { prim = s.SessMayaB; tag = "DeepSeek "; }
+                else if (showMaya && s.SessMayaB.Up) { prim = s.SessMayaB; tag = s.MayaShortLabel + " "; }
                 else if (showLan && s.SessLanB.Up) { prim = s.SessLanB; tag = "备机 "; }
 
                 List<Theme.Seg> ft = new List<Theme.Seg>(24);
@@ -10056,10 +10180,10 @@ print(json.dumps(out))
             SessionBackend prim = null;
             string tag = "";
             if (s.SessLocalB.Up && s.SessLocalB.Busy) prim = s.SessLocalB;
-            else if (s.SessMayaB.Up && s.SessMayaB.Busy) { prim = s.SessMayaB; tag = "DeepSeek "; }
+            else if (s.SessMayaB.Up && s.SessMayaB.Busy) { prim = s.SessMayaB; tag = s.MayaShortLabel + " "; }
             else if (s.SessLanB.Up && s.SessLanB.Busy) { prim = s.SessLanB; tag = "备机 "; }
             else if (s.SessLocalB.Up) prim = s.SessLocalB;
-            else if (s.SessMayaB.Up) { prim = s.SessMayaB; tag = "DeepSeek "; }
+            else if (s.SessMayaB.Up) { prim = s.SessMayaB; tag = s.MayaShortLabel + " "; }
             else if (s.SessLanB.Up) { prim = s.SessLanB; tag = "备机 "; }
 
             List<Theme.Seg> ft = new List<Theme.Seg>(24);
@@ -10541,6 +10665,7 @@ print(json.dumps(out))
                     pct = mb.ReadTotal > 0 ? (float)((double)mb.ReadDone / mb.ReadTotal) : 0f;
                     detail = "读词";
                     if (pct > 0f) detail += " " + ((int)Math.Round(pct * 100.0)) + "%";
+                    else if (mb.PrefillTokPerS >= 1) detail += " " + RateText(mb.PrefillTokPerS) + " tok/s";
                     accent = Theme.Cpu;
                 }
                 else
@@ -10566,7 +10691,7 @@ print(json.dumps(out))
                 accent = Color.FromArgb(120, 205, 165);
                 dc = Theme.TextSub;
             }
-            CompactTaskRow(g, "DeepSeek", detail, pct, accent, dc, x, y, w);
+            CompactTaskRow(g, s.MayaShortLabel, detail, pct, accent, dc, x, y, w);
         }
 
         private void DrawCompactComfyRow(Graphics g, float x, float y, float w, Snapshot s)
