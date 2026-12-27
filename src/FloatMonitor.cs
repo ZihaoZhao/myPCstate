@@ -25,9 +25,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("FloatMonitor")]
 [assembly: System.Reflection.AssemblyDescription("DESKTOP HARDWARE AND AI SERVICE MONITOR")]
-[assembly: System.Reflection.AssemblyVersion("1.0.9.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.9.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.9")]
+[assembly: System.Reflection.AssemblyVersion("1.0.10.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.10.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.10")]
 
 namespace FloatMonitor
 {
@@ -6282,6 +6282,121 @@ print(json.dumps(out))
         }
     }
 
+    // =====================================================================
+    //  可选 SSH 本地端口转发：备机新 Strata 终端只监听/放行备机 loopback 时，
+    //  监控在本机拉起 ssh -N -L 127.0.0.1:<本地端口>:127.0.0.1:<远端端口>，
+    //  HTTP 探针走本地隧道；GPU/ComfyUI 的 SSH 仍直连原 LanUrl 的备机地址。
+    //  配置格式 lanforward=本地端口:备机IP:远端端口，例如 18083:192.168.50.213:8082。
+    // =====================================================================
+    internal sealed class SshForwarder
+    {
+        private readonly int _localPort, _remotePort;
+        private readonly string _host = "";
+        private Process _proc;
+        private DateTime _nextStart = DateTime.MinValue;
+        private DateTime _lastErrLog = DateTime.MinValue;
+
+        public SshForwarder(string spec)
+        {
+            string s = spec == null ? "" : spec.Trim();
+            string[] p = s.Split(':');
+            if (p.Length == 3 && p[1].Trim().Length > 0)
+            {
+                int lp = 0, rp = 0;
+                if (int.TryParse(p[0].Trim(), out lp) && int.TryParse(p[2].Trim(), out rp)
+                    && lp > 0 && lp < 65536 && rp > 0 && rp < 65536)
+                {
+                    _localPort = lp; _remotePort = rp; _host = p[1].Trim();
+                }
+            }
+        }
+
+        public static bool TryParseLocalPort(string spec, out int port)
+        {
+            port = 0;
+            string s = spec == null ? "" : spec.Trim();
+            string[] p = s.Split(':');
+            if (p.Length != 3 || p[1].Trim().Length == 0) return false;
+            int lp = 0, rp = 0;
+            if (!int.TryParse(p[0].Trim(), out lp) || !int.TryParse(p[2].Trim(), out rp)) return false;
+            if (lp <= 0 || lp >= 65536 || rp <= 0 || rp >= 65536) return false;
+            port = lp;
+            return true;
+        }
+
+        public bool Wanted { get { return _host.Length > 0; } }
+        public int LocalPort { get { return _localPort; } }
+
+        private static bool PortOpen(int port)
+        {
+            try
+            {
+                using (TcpClient c = new TcpClient())
+                {
+                    IAsyncResult ar = c.BeginConnect("127.0.0.1", port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(150)) return false;
+                    c.EndConnect(ar);
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        public void Ensure()
+        {
+            if (!Wanted) return;
+            try
+            {
+                if (_proc != null && !_proc.HasExited) return;
+                if (_proc != null) { try { _proc.Dispose(); } catch { } _proc = null; _nextStart = DateTime.Now.AddSeconds(2); }
+                // 端口已经有人监听（例如上次监控被强制结束时留下的同一转发）：直接复用，别重复拉起冲突另一个 ssh。
+                if (PortOpen(_localPort)) return;
+                DateTime now = DateTime.Now;
+                if (now < _nextStart) return;
+                _nextStart = now.AddSeconds(4);
+                string ssh = Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh.exe");
+                if (!File.Exists(ssh)) ssh = "ssh";
+                string key = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh", "id_ed25519");
+                string args = "-N -L 127.0.0.1:" + _localPort + ":127.0.0.1:" + _remotePort +
+                    " -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3" +
+                    " -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR";
+                if (File.Exists(key)) args += " -i \"" + key + "\"";
+                args += " Administrator@" + _host;
+                ProcessStartInfo psi = new ProcessStartInfo(ssh, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                _proc = Process.Start(psi);
+                if (_proc != null) Log.Write("LAN HTTP forward started: 127.0.0.1:" + _localPort + " -> " + _host + ":" + _remotePort + " pid=" + _proc.Id);
+            }
+            catch (Exception ex)
+            {
+                if ((DateTime.Now - _lastErrLog).TotalSeconds > 30)
+                {
+                    _lastErrLog = DateTime.Now;
+                    string msg = ex.Message ?? "";
+                    if (msg.Length > 120) msg = msg.Substring(0, 120);
+                    Log.Write("LAN HTTP forward start failed: " + msg);
+                }
+            }
+        }
+
+        public void Stop()
+        {
+            try
+            {
+                if (_proc != null && !_proc.HasExited)
+                {
+                    _proc.Kill();
+                    try { _proc.WaitForExit(1000); } catch { }
+                }
+            }
+            catch { }
+            try { if (_proc != null) _proc.Dispose(); } catch { }
+            _proc = null;
+        }
+    }
+
     internal sealed class Sampler : IDisposable
     {
         private volatile Snapshot _current = Snapshot.Empty();
@@ -6363,7 +6478,19 @@ print(json.dumps(out))
         public string LanKey = "";
         public string LanComfyOut = "";
         public string LanFfprobe = "";
+        public string LanForward = "";
+        private SshForwarder _lanForwarder;
         private RemoteComfyProbe _remoteComfy;
+        /// <summary>备机 HTTP 探针实际地址：配置了 lanforward 时走本地 SSH 转发端口，SSH/GPU 探针仍用原 LanUrl 主机。</summary>
+        public string EffectiveLanHttpUrl
+        {
+            get
+            {
+                int lp;
+                if (SshForwarder.TryParseLocalPort(LanForward, out lp)) return "http://127.0.0.1:" + lp;
+                return LanUrl;
+            }
+        }
         /// <summary>本地 DeepSeek 模型（Delta serve_ds41）地址，空则不监控</summary>
         public string MayaUrl = "http://127.0.0.1:8180";
         /// <summary>路由器排队信息地址（/_router/queue）</summary>
@@ -6390,8 +6517,10 @@ print(json.dumps(out))
             try { _io.InitDisk(); } catch { }
             try { _io.InitNet(); } catch { }
             try { _comfy.Start(); } catch { }
-            if (!string.IsNullOrEmpty(LanUrl)) _lan = new LanProbe(LanUrl, LanKey);
-            if (!string.IsNullOrEmpty(LanUrl)) _lanSess = new StrataSessionProbe(LanUrl, LanKey);
+            if (!string.IsNullOrEmpty(LanForward)) { _lanForwarder = new SshForwarder(LanForward); _lanForwarder.Ensure(); }
+            string lanHttpUrl = EffectiveLanHttpUrl;
+            if (!string.IsNullOrEmpty(LanUrl)) _lan = new LanProbe(lanHttpUrl, LanKey);
+            if (!string.IsNullOrEmpty(LanUrl)) _lanSess = new StrataSessionProbe(lanHttpUrl, LanKey);
             if (!string.IsNullOrEmpty(LanUrl)) _lanGpu = new LanGpuProbe(LanUrl);
             if (!string.IsNullOrEmpty(MayaUrl)) _maya = new MayaMeter(MayaUrl);
             if (!string.IsNullOrEmpty(VideoDir)) _video = new VideoMeter(VideoDir);
@@ -7254,7 +7383,13 @@ print(json.dumps(out))
 
             if (!string.IsNullOrEmpty(LanUrl))
             {
-                if (_lanSess == null) _lanSess = new StrataSessionProbe(LanUrl, LanKey);
+                if (!string.IsNullOrEmpty(LanForward))
+                {
+                    if (_lanForwarder == null) _lanForwarder = new SshForwarder(LanForward);
+                    _lanForwarder.Ensure();
+                }
+                string lanHttpUrl = EffectiveLanHttpUrl;
+                if (_lanSess == null) _lanSess = new StrataSessionProbe(lanHttpUrl, LanKey);
                 if (_lanGpu == null) _lanGpu = new LanGpuProbe(LanUrl);
                 // 即使 Strata 离线，也通过 SSH 看备机 GPU 到底在跑什么
                 _lanGpu.Poll();
@@ -7575,6 +7710,7 @@ print(json.dumps(out))
             _io.Dispose();
             try { _strata.Flush(); } catch { }
             try { _comfy.Dispose(); } catch { }
+            try { if (_lanForwarder != null) _lanForwarder.Stop(); } catch { }
             try { if (_lan != null) _lan.Flush(); } catch { }
             try { if (_maya != null) _maya.Flush(); } catch { }
             try { ActivityHistory.CloseAll(Epoch(DateTime.Now)); } catch { }
@@ -7603,6 +7739,7 @@ print(json.dumps(out))
         public string LanKey = "";
         public string LanComfyOut = "";
         public string LanFfprobe = "";
+        public string LanForward = "";   // 可选：本地端口:备机IP:备机端口，经 SSH 本地转发访问仅 loopback 的备机模型
         public string MayaUrl = "http://127.0.0.1:8180";
         public string RouterQueueUrl = "http://127.0.0.1:18080/_router/queue";
         public string ComfyOut = "";
@@ -7662,6 +7799,7 @@ print(json.dumps(out))
                             case "lankey": s.LanKey = v; break;
                             case "lancomfyout": s.LanComfyOut = v; break;
                             case "lanffprobe": s.LanFfprobe = v; break;
+                            case "lanforward": s.LanForward = v; break;
                             case "mayaurl": s.MayaUrl = v; break;
                             case "routerqueue": s.RouterQueueUrl = v; break;
                             case "comfyout": s.ComfyOut = v; break;
@@ -7702,6 +7840,7 @@ print(json.dumps(out))
                 sb.AppendLine("lankey=" + LanKey);
                 sb.AppendLine("lancomfyout=" + LanComfyOut);
                 sb.AppendLine("lanffprobe=" + LanFfprobe);
+                sb.AppendLine("lanforward=" + LanForward);
                 sb.AppendLine("mayaurl=" + MayaUrl);
                 sb.AppendLine("routerqueue=" + RouterQueueUrl);
                 sb.AppendLine("comfyout=" + ComfyOut);
@@ -8108,6 +8247,7 @@ print(json.dumps(out))
             _sampler.LanKey = _settings.LanKey == null ? "" : _settings.LanKey.Trim();
             _sampler.LanComfyOut = _settings.LanComfyOut == null ? "" : _settings.LanComfyOut.Trim();
             _sampler.LanFfprobe = _settings.LanFfprobe == null ? "" : _settings.LanFfprobe.Trim();
+            _sampler.LanForward = _settings.LanForward == null ? "" : _settings.LanForward.Trim();
             _mayaUrl = _settings.MayaUrl == null ? "" : _settings.MayaUrl.Trim();
             _sampler.MayaUrl = _mayaUrl;
             _sampler.RouterQueueUrl = string.IsNullOrEmpty(_settings.RouterQueueUrl)
