@@ -25,9 +25,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("FloatMonitor")]
 [assembly: System.Reflection.AssemblyDescription("DESKTOP HARDWARE AND AI SERVICE MONITOR")]
-[assembly: System.Reflection.AssemblyVersion("1.0.8.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.8.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.8")]
+[assembly: System.Reflection.AssemblyVersion("1.0.9.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.9.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.9")]
 
 namespace FloatMonitor
 {
@@ -6370,6 +6370,8 @@ print(json.dumps(out))
         public string RouterQueueUrl = "http://127.0.0.1:18080/_router/queue";
         /// <summary>会话进度图时间窗（秒），默认 1 小时</summary>
         public double SessionWindowSec = 3600.0;
+        /// <summary>备机模型时间窗（秒），与本地独立</summary>
+        public double LanSessionWindowSec = 3600.0;
         public string ComfyOut = "";
         public string ComfyUrl = "http://127.0.0.1:8188";
         private int _baseMhz;
@@ -7215,7 +7217,7 @@ print(json.dumps(out))
                 }
             }
 
-            double winSpan = SessionMath.NormalizeSpan((int)Math.Round(SessionWindowSec));
+            double winSpan = SessionMath.NormalizeSpan((int)Math.Round(d.Source == "lan" ? LanSessionWindowSec : SessionWindowSec));
             List<SessionSeg> merged;
             double occ = ComputeMerged(occLanes, nowEpoch, winSpan, out merged);
             // 服务端请求历史有限，12h/24h 窗口用本地持久化忙闲区间补齐较早部分。
@@ -7594,7 +7596,8 @@ print(json.dumps(out))
         public bool ShowStrata = true;
         public bool ShowMaya = true;
         public bool ShowSess = true;
-        public int SessSpanSec = 3600;  // 会话进度图时间窗，默认 1 小时
+        public int SessSpanSec = 10800;  // 本机模型时间窗
+        public int LanSpanSec = 0;       // 备机模型时间窗；旧配置没有该项时继承本机当前档位
         public bool ShowComfy = true;
         public string LanStrata = "";
         public string LanKey = "";
@@ -7645,8 +7648,13 @@ print(json.dumps(out))
                             case "sessspan":
                                 {
                                     int ss = ParseInt(v, s.SessSpanSec);
-                                    // 旧版本的 1/5/15/30 分钟档位统一迁移到默认 1 小时
                                     if (SessionMath.IsSpanPreset(ss)) s.SessSpanSec = ss;
+                                }
+                                break;
+                            case "lanspan":
+                                {
+                                    int ls = ParseInt(v, 0);
+                                    if (SessionMath.IsSpanPreset(ls)) s.LanSpanSec = ls;
                                 }
                                 break;
                             case "comfy": s.ShowComfy = v == "1"; break;
@@ -7664,6 +7672,8 @@ print(json.dumps(out))
                 }
             }
             catch { }
+            // 旧配置没有 lanspan：备机先继承本机当前档位，之后两者独立调节。
+            if (!SessionMath.IsSpanPreset(s.LanSpanSec)) s.LanSpanSec = SessionMath.NormalizeSpan(s.SessSpanSec);
             return s;
         }
 
@@ -7686,6 +7696,7 @@ print(json.dumps(out))
                 sb.AppendLine("maya=" + (ShowMaya ? "1" : "0"));
                 sb.AppendLine("sess=" + (ShowSess ? "1" : "0"));
                 sb.AppendLine("sessspan=" + SessSpanSec);
+                sb.AppendLine("lanspan=" + (LanSpanSec > 0 ? LanSpanSec : SessSpanSec));
                 sb.AppendLine("comfy=" + (ShowComfy ? "1" : "0"));
                 sb.AppendLine("lanstrata=" + LanStrata);
                 sb.AppendLine("lankey=" + LanKey);
@@ -8048,6 +8059,7 @@ print(json.dumps(out))
         private bool _showMaya;
         private bool _showSess;
         private int _sessSpan = 3600;
+        private int _lanSessSpan = 10800;
         private int _lastUpperClickTick;
         private bool _showComfy;
         private string _lanUrl = "";
@@ -8087,7 +8099,9 @@ print(json.dumps(out))
             _showMaya = _settings.ShowMaya;
             _showSess = _settings.ShowSess;
             _sessSpan = SessionMath.NormalizeSpan(_settings.SessSpanSec);
+            _lanSessSpan = SessionMath.NormalizeSpan(_settings.LanSpanSec);
             _sampler.SessionWindowSec = _sessSpan;
+            _sampler.LanSessionWindowSec = _lanSessSpan;
             _showComfy = _settings.ShowComfy;
             _lanUrl = _settings.LanStrata == null ? "" : _settings.LanStrata.Trim();
             _sampler.LanUrl = _lanUrl;
@@ -8337,17 +8351,29 @@ print(json.dumps(out))
             sessItem.Name = "sess";
             _menu.Items.Add(sessItem);
 
-            ToolStripMenuItem spanMenu = new ToolStripMenuItem("会话时间窗");
+            ToolStripMenuItem spanMenu = new ToolStripMenuItem("本机时间窗");
             foreach (int s in SessionMath.SpanPresets)
             {
                 int sec = s;
                 ToolStripMenuItem it = new ToolStripMenuItem(SessionMath.SpanShort(sec));
                 it.Tag = sec;
-                it.Click += delegate { SetSessionSpan(sec); };
+                it.Click += delegate { SetModelSpan(false, sec); };
                 spanMenu.DropDownItems.Add(it);
             }
             spanMenu.Name = "sessspan";
             _menu.Items.Add(spanMenu);
+
+            ToolStripMenuItem lanSpanMenu = new ToolStripMenuItem("备机时间窗");
+            foreach (int s in SessionMath.SpanPresets)
+            {
+                int sec = s;
+                ToolStripMenuItem it = new ToolStripMenuItem(SessionMath.SpanShort(sec));
+                it.Tag = sec;
+                it.Click += delegate { SetModelSpan(true, sec); };
+                lanSpanMenu.DropDownItems.Add(it);
+            }
+            lanSpanMenu.Name = "lanspan";
+            _menu.Items.Add(lanSpanMenu);
 
             ToolStripMenuItem comfyItem = new ToolStripMenuItem("显示 ComfyUI");
             comfyItem.Click += delegate
@@ -8497,6 +8523,13 @@ print(json.dumps(out))
                 {
                     ToolStripMenuItem mi = it as ToolStripMenuItem;
                     if (mi != null && mi.Tag is int) mi.Checked = (int)mi.Tag == _sessSpan;
+                }
+            ToolStripMenuItem lanSpan = _menu.Items["lanspan"] as ToolStripMenuItem;
+            if (lanSpan != null)
+                foreach (ToolStripItem it in lanSpan.DropDownItems)
+                {
+                    ToolStripMenuItem mi = it as ToolStripMenuItem;
+                    if (mi != null && mi.Tag is int) mi.Checked = (int)mi.Tag == _lanSessSpan;
                 }
 
             ToolStripMenuItem ui = _menu.Items["uisize"] as ToolStripMenuItem;
@@ -10271,10 +10304,10 @@ print(json.dumps(out))
             using (SolidBrush dot = new SolidBrush(dotC))
                 g.FillEllipse(dot, dotX, y + 5f, 6f, 6f);
 
-            // 时间轴图例（同时用于服务占用轨与会话泳道）
-            double span = SessionMath.NormalizeSpan(_sessSpan);
-            string ago = SessionMath.SpanAgo(span);
-            Theme.Text(g, ago, Theme.FSmall, Theme.TextMuted, x, y + 28f);
+            // 本机与备机各自维护时间窗；点击对应卡片可独立循环切换档位。
+            double spanLocal = SessionMath.NormalizeSpan(_sessSpan);
+            double spanLan = SessionMath.NormalizeSpan(_lanSessSpan);
+            Theme.Text(g, "单击卡片切档", Theme.FSmall, Theme.TextMuted, x, y + 28f);
             float lx = x + w / 2f - 94f;
             DrawLegend(g, ref lx, y + 32f, "读词", Theme.Cpu);
             DrawLegend(g, ref lx, y + 32f, "生成", Color.FromArgb(255, 180, 84));
@@ -10282,11 +10315,13 @@ print(json.dumps(out))
             Theme.TextRight(g, "现在", Theme.FSmall, Theme.TextMuted, x + w, y + 28f);
 
             double nowEpoch = (DateTime.Now.ToUniversalTime() - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
-            double t0 = nowEpoch - span, t1 = nowEpoch;
+            double t1 = nowEpoch;
+            double t0Local = nowEpoch - spanLocal;
+            double t0Lan = nowEpoch - spanLan;
 
             float yy = y + 52f;
-            if (showLan) { DrawServiceBlock(g, x, yy, w, s.SessLanB, s, t0, t1, span); yy += 128f; }
-            if (showMaya) { DrawServiceBlock(g, x, yy, w, s.SessMayaB, s, t0, t1, span); yy += 128f; }
+            if (showLan) { DrawServiceBlock(g, x, yy, w, s.SessLanB, s, t0Lan, t1, spanLan); yy += 128f; }
+            if (showMaya) { DrawServiceBlock(g, x, yy, w, s.SessMayaB, s, t0Local, t1, spanLocal); yy += 128f; }
 
             if (_showSess)
             {
@@ -10344,8 +10379,11 @@ print(json.dumps(out))
                     }
                     else
                     {
-                        // 已完成会话行保留时间轴刻度，用来对照它发生在 3h/12h/24h 窗口的哪个位置。
-                        DrawSegTrack(g, lane.Segs, t0, t1, span, trkX, ry + 4f, trkW, 8f, Color.FromArgb(22, 30, 42));
+                        // 已完成会话行保留各自来源的时间轴刻度：备机会话按备机时间窗，本机会话按本机时间窗。
+                        bool laneLan = lane.Source == "lan";
+                        double laneSpan = laneLan ? spanLan : spanLocal;
+                        double laneT0 = nowEpoch - laneSpan;
+                        DrawSegTrack(g, lane.Segs, laneT0, t1, laneSpan, trkX, ry + 4f, trkW, 8f, Color.FromArgb(22, 30, 42));
                     }
                     Theme.TextRight(g, state, Theme.FSmall, col, x + w, ry);
                 }
@@ -11316,7 +11354,7 @@ print(json.dumps(out))
 
             int hover = HitButton(e.Location);
             if (hover != _hoverBtn) { _hoverBtn = hover; Render(); }
-            Cursor = (hover >= 0 || HitUpperArea(e.Location)) ? Cursors.Hand : Cursors.Default;
+            Cursor = (hover >= 0 || HitModelArea(e.Location) != 0) ? Cursors.Hand : Cursors.Default;
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -11331,13 +11369,17 @@ print(json.dumps(out))
                 if (btn == 0) { _compact = !_compact; _settings.Compact = _compact; ToggleLayout(); return; }
 
                 if (_moved) { _userMoved = true; RememberPosition(); _saveDebounce.Stop(); _saveDebounce.Start(); }
-                else if (HitUpperArea(e.Location))
+                else
                 {
-                    int tick = Environment.TickCount;
-                    if (e.Clicks <= 1 && Math.Abs(tick - _lastUpperClickTick) > 350)
+                    int area = HitModelArea(e.Location);
+                    if (area != 0)
                     {
-                        _lastUpperClickTick = tick;
-                        CycleSessionSpan();
+                        int tick = Environment.TickCount;
+                        if (e.Clicks <= 1 && Math.Abs(tick - _lastUpperClickTick) > 350)
+                        {
+                            _lastUpperClickTick = tick;
+                            CycleModelSpan(area == 1);
+                        }
                     }
                 }
             }
@@ -11348,7 +11390,7 @@ print(json.dumps(out))
             base.OnMouseDoubleClick(e);
             if (e.Button != MouseButtons.Left) return;
             if (HitButton(e.Location) >= 0) return;
-            if (HitUpperArea(e.Location)) return;
+            if (HitModelArea(e.Location) != 0) return;
             _compact = !_compact;
             _settings.Compact = _compact;
             ToggleLayout();
@@ -11364,19 +11406,29 @@ print(json.dumps(out))
             return -1;
         }
 
-        /// <summary>上半区域 = AI 服务/会话进度图区域；单击循环切换时间窗</summary>
-        private bool HitUpperArea(Point p)
+        /// <summary>命中模型卡片：返回 1=备机模型，2=本机模型，0=其他。单击对应卡片独立切时间窗。</summary>
+        private int HitModelArea(Point p)
         {
-            if (_compact) return false;
+            if (_compact) return 0;
             float lx = p.X / _zoom;
             float ly = p.Y / _zoom;
             float x0 = ShadowPad + Pad;
             float cw = FullWidth - Pad * 2f;
             float top = ShadowPad + Pad + 26f + 10f;
-            int aiBackends = ((_showStrata && !string.IsNullOrEmpty(_lanUrl)) ? 1 : 0) + (_showMaya ? 1 : 0);
-            if (aiBackends <= 0 && !_showSess) return false;
-            float h = 52f + aiBackends * 128f + (_showSess ? 158f : 0f) + 12f;
-            return lx >= x0 && lx <= x0 + cw && ly >= top && ly <= top + h;
+            bool showLan = _showStrata && !string.IsNullOrEmpty(_lanUrl);
+            bool showMaya = _showMaya;
+            if (lx < x0 || lx > x0 + cw) return 0;
+            float yy = top + 52f;
+            if (showLan)
+            {
+                if (ly >= yy && ly <= yy + 120f) return 1;
+                yy += 128f;
+            }
+            if (showMaya)
+            {
+                if (ly >= yy && ly <= yy + 120f) return 2;
+            }
+            return 0;
         }
 
         /// <summary>设置界面缩放（0.8–2.0，按 5% 吸附）</summary>
@@ -11401,20 +11453,30 @@ print(json.dumps(out))
                 StepUi(e.Delta > 0 ? 0.05f : -0.05f);
         }
 
-        private void SetSessionSpan(int sec)
+        private void SetModelSpan(bool lan, int sec)
         {
             int span = SessionMath.NormalizeSpan(sec);
-            if (span == _sessSpan && Math.Abs(_sampler.SessionWindowSec - span) < 0.5) return;
-            _sessSpan = span;
-            _sampler.SessionWindowSec = span;
-            _settings.SessSpanSec = span;
+            if (!lan)
+            {
+                if (span == _sessSpan && Math.Abs(_sampler.SessionWindowSec - span) < 0.5) return;
+                _sessSpan = span;
+                _sampler.SessionWindowSec = span;
+                _settings.SessSpanSec = span;
+            }
+            else
+            {
+                if (span == _lanSessSpan && Math.Abs(_sampler.LanSessionWindowSec - span) < 0.5) return;
+                _lanSessSpan = span;
+                _sampler.LanSessionWindowSec = span;
+                _settings.LanSpanSec = span;
+            }
             Render();
             _settings.Save();
         }
 
-        private void CycleSessionSpan()
+        private void CycleModelSpan(bool lan)
         {
-            SetSessionSpan(SessionMath.NextSpan(_sessSpan));
+            SetModelSpan(lan, SessionMath.NextSpan(lan ? _lanSessSpan : _sessSpan));
         }
 
         private void ToggleLayout()
