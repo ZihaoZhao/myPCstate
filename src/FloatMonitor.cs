@@ -25,9 +25,9 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("FloatMonitor")]
 [assembly: System.Reflection.AssemblyDescription("DESKTOP HARDWARE AND AI SERVICE MONITOR")]
-[assembly: System.Reflection.AssemblyVersion("1.0.5.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.5.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.5")]
+[assembly: System.Reflection.AssemblyVersion("1.0.6.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.6.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.6")]
 
 namespace FloatMonitor
 {
@@ -403,6 +403,8 @@ namespace FloatMonitor
         public string State = "";
         public double Elapsed, TokPerS, TokPerSMean, PrefillTokPerS, ReadingEta, Occupancy;
         public double ReadEstPct, ReadSpeed, ReadEstTokens;   // 读取提示的预估进度(0..1)、读取速度(tok/s)、预估已读 token
+        public double RecentDecodeMean, LastDecodeTokS, LastTtftS;   // 近期已完成请求的纯解码速度与首字延迟
+        public int RecentCount;
         public long PromptTokens, ReadDone, ReadTotal, Generated, MaxTokens, Queued;
         public List<SessionSeg> Merged = new List<SessionSeg>();
         // 备机 GPU 当前实际任务不是 Strata 时的展示字段（TaskKind 为空表示标准服务）
@@ -2946,6 +2948,7 @@ namespace FloatMonitor
         public long PromptToday { get { return _promptToday; } }
         public long PromptTotal { get { return _promptTotal; } }
         public long ReqToday { get { return _reqToday; } }
+        public long CostHit { get { return _costHit; } }
 
         private static string StatePath
         {
@@ -4839,6 +4842,12 @@ for d in cfg['dirs']:
         private long _promptTokens, _generated, _maxTokens, _queued, _readDone, _readTotal;
         private double _elapsed, _tokPerS, _tokPerSMean, _prefillTokPerS, _readingEta;
         private bool _hasReadProgress;
+        private double _readEstPct, _readSpeedTokS, _readEstTokens;
+        private long _readLastActualDone;
+        private double _readLastActualElapsed;
+        private bool _readTracking;
+        private readonly List<double> _readSamplesDone = new List<double>();
+        private readonly List<double> _readSamplesElapsed = new List<double>();
         private readonly object _reqLock = new object();
         private readonly List<MayaRequest> _requests = new List<MayaRequest>();
         private readonly HashSet<string> _reqKeys = new HashSet<string>();
@@ -4878,6 +4887,9 @@ for d in cfg['dirs']:
         public double TokPerSMean { get { return _tokPerSMean; } }
         public double PrefillTokPerS { get { return _prefillTokPerS; } }
         public double ReadingEta { get { return _readingEta; } }
+        public double ReadEstPct { get { return _readEstPct; } }
+        public double ReadSpeed { get { return _readSpeedTokS; } }
+        public double ReadEstTokens { get { return _readEstTokens; } }
         public List<MayaRequest> Requests { get { lock (_reqLock) { return new List<MayaRequest>(_requests); } } }
         public bool HasHardware { get { return _hasHardware; } }
         public double HwCpu { get { return _hwCpu; } }
@@ -4976,19 +4988,100 @@ for d in cfg['dirs']:
                         _hasHardware = false;
                     }
                     _up = true;
-                    if (Busy && (_state == "reading" || _state == "prefill"))
+                    bool lanReading = Busy && (_state == "reading" || _state == "prefill");
+                    if (lanReading)
                     {
+                        // 与本地 Strata 同一套估算：prompt_read 按块上报期间用最近真实样本的窗口速率外推已读 token/ETA，
+                        // 不再直接用会随空闲秒数衰减的 prefill_tok_s_mean，也不把缓存前缀当新增读取 tokens。
                         long total = _readTotal > 0 ? _readTotal : _promptTokens;
-                        if (_hasReadProgress && _readDone > 0 && total > _readDone && _prefillTokPerS >= 1)
-                            _readingEta = (double)(total - _readDone) / _prefillTokPerS;
+                        bool actual = _hasReadProgress && _readDone > 0 && total > 0;
+                        double elapsed = _elapsed > 0 ? _elapsed : 0;
+                        double engineAvg = _prefillTokPerS > 0 ? _prefillTokPerS : 0;
+                        if (actual)
+                        {
+                            long done = _readDone > total ? total : _readDone;
+                            bool reset = !_readTracking || elapsed + 0.5 < _readLastActualElapsed || done < _readLastActualDone;
+                            if (reset)
+                            {
+                                _readTracking = true;
+                                _readSamplesDone.Clear();
+                                _readSamplesElapsed.Clear();
+                            }
+                            if (_readSamplesDone.Count == 0 || done > _readSamplesDone[_readSamplesDone.Count - 1] + 0.5)
+                            {
+                                _readSamplesDone.Add((double)done);
+                                _readSamplesElapsed.Add(elapsed);
+                                if (_readSamplesDone.Count > 8)
+                                {
+                                    _readSamplesDone.RemoveAt(0);
+                                    _readSamplesElapsed.RemoveAt(0);
+                                }
+                                _readLastActualDone = done;
+                                _readLastActualElapsed = elapsed;
+                            }
+                            int ns = _readSamplesDone.Count;
+                            double speed = 0;
+                            if (ns >= 2)
+                            {
+                                int first = ns - 4;
+                                if (first < 0) first = 0;
+                                double dd = _readSamplesDone[ns - 1] - _readSamplesDone[first];
+                                double de = _readSamplesElapsed[ns - 1] - _readSamplesElapsed[first];
+                                if (de >= 1.0 && dd > 0) speed = dd / de;
+                            }
+                            if (speed <= 0 && engineAvg > 0) speed = engineAvg;
+                            if (speed <= 0 && elapsed > 0.2) speed = (double)done / elapsed;
+                            if (speed < 0) speed = 0;
+                            _readSpeedTokS = speed;
+                            double since = elapsed - (_readSamplesElapsed.Count > 0 ? _readSamplesElapsed[_readSamplesElapsed.Count - 1] : elapsed);
+                            if (since < 0) since = 0;
+                            double estTokens = _readLastActualDone + speed * since;
+                            double cap = total > 0 ? Math.Max(1.0, total * 0.99) : 0;
+                            if (estTokens > cap) estTokens = cap;
+                            if (estTokens < _readLastActualDone) estTokens = _readLastActualDone;
+                            _readEstTokens = estTokens;
+                            _readEstPct = total > 0 ? estTokens / total : 0;
+                            _readingEta = speed >= 1 ? Math.Max(0.0, ((double)total - estTokens) / speed) : 0;
+                        }
                         else
-                            _readingEta = SessionMath.EstimateReadingEta(_requests, total, _elapsed);
+                        {
+                            _readSamplesDone.Clear(); _readSamplesElapsed.Clear();
+                            double eta = SessionMath.EstimateReadingEta(_requests, total, elapsed);
+                            double estTokens2 = 0;
+                            if (eta > 0)
+                            {
+                                _readingEta = eta;
+                                double estTotal = elapsed + eta;
+                                double pct = estTotal > 0 ? elapsed / estTotal : 0;
+                                if (pct < _readEstPct) pct = _readEstPct;
+                                if (pct > 0.99) pct = 0.99;
+                                _readEstPct = pct;
+                                estTokens2 = total > 0 ? pct * total : 0;
+                            }
+                            else if (engineAvg >= 1 && elapsed > 0 && total > 0)
+                            {
+                                estTokens2 = Math.Min((double)total, engineAvg * elapsed);
+                                double pct = estTokens2 / total;
+                                if (pct < _readEstPct) { pct = _readEstPct; estTokens2 = pct * total; }
+                                _readEstPct = pct;
+                                _readingEta = Math.Max(0.0, ((double)total - estTokens2) / engineAvg);
+                            }
+                            else _readingEta = 0;
+                            _readEstTokens = estTokens2;
+                            _readSpeedTokS = engineAvg;
+                        }
                         if (_readTotal <= 0) _readTotal = total;
-                        if (_readingEta > 600) _readingEta = 600;
+                        if (_readEstPct < 0) _readEstPct = 0;
+                        if (_readEstPct > 1) _readEstPct = 1;
+                        if (_readingEta < 0) _readingEta = 0;
+                        if (_readingEta > 3600) _readingEta = 3600;
                     }
                     else
                     {
                         _readDone = 0; _readTotal = 0; _readingEta = 0; _hasReadProgress = false;
+                        _readEstPct = 0; _readSpeedTokS = 0; _readEstTokens = 0;
+                        _readLastActualDone = 0; _readLastActualElapsed = 0; _readTracking = false;
+                        _readSamplesDone.Clear(); _readSamplesElapsed.Clear();
                         if (!Busy)
                         {
                             _elapsed = 0; _tokPerS = 0; _tokPerSMean = 0;
@@ -6198,6 +6291,8 @@ print(json.dumps(out))
             public string State = "", Phase = "";
             public double Elapsed, TokPerS, TokPerSMean, PrefillTokPerS, ReadingEta;
             public double ReadEstPct, ReadSpeed, ReadEstTokens;
+            public double RecentDecodeMean, LastDecodeTokS, LastTtftS;
+            public int RecentCount;
             public long PromptTokens, ReadDone, ReadTotal, Generated, MaxTokens, Queued;
             public List<MayaRequest> Requests;
         }
@@ -6538,9 +6633,10 @@ print(json.dumps(out))
                     s.LanModel = _lan.Model;
                     s.LanHasTotals = _lan.HasTotals;
                     s.LanOutToday = _lan.OutToday;
-                    s.LanOutTotal = _lan.ApiOut;
-                    s.LanInTokens = _lan.ApiPrompt;
-                    s.LanHitTokens = _lan.ApiReused;
+                    // 备机卡片“累计”用本地持久化的跨实例累计；ApiOut/ApiPrompt 只是服务端当前实例的里程，重启后会比“今日”还小。
+                    s.LanOutTotal = _lan.OutTotal > 0 ? _lan.OutTotal : _lan.ApiOut;
+                    s.LanInTokens = _lan.PromptTotal > 0 ? _lan.PromptTotal : _lan.ApiPrompt;
+                    s.LanHitTokens = _lan.CostHit > 0 ? _lan.CostHit : _lan.ApiReused;
                     s.LanPromptToday = _lan.PromptToday;
                     // 费用必须在 Poll 之后再取，否则拿到的是上一轮的旧值（滞后一拍）
                     s.LanCostToday = _lan.CostToday;
@@ -6629,6 +6725,46 @@ print(json.dumps(out))
             if (v >= 1000) return (v / 1000.0).ToString("0.0") + "K";
             if (v >= 100) return ((int)Math.Round(v)).ToString();
             return v.ToString("0.0");
+        }
+
+        private sealed class RecentSpeedStats
+        {
+            public double DecodeMean, LastDecodeTokS, LastTtftS;
+            public int Count;
+        }
+
+        private static RecentSpeedStats CalcRecentSpeed(List<MayaRequest> rq)
+        {
+            RecentSpeedStats st = new RecentSpeedStats();
+            if (rq == null || rq.Count == 0) return st;
+            List<MayaRequest> ordered = new List<MayaRequest>();
+            for (int i = 0; i < rq.Count; i++)
+            {
+                MayaRequest rr = rq[i];
+                if (rr.Time > 0 && rr.Duration > 0 && rr.Finish != "cancel") ordered.Add(rr);
+            }
+            ordered.Sort(delegate(MayaRequest a, MayaRequest b) { return b.End.CompareTo(a.End); });
+            int recentN = Math.Min(24, ordered.Count);
+            double decSum = 0;
+            int decN = 0;
+            MayaRequest lastDec = null;
+            for (int i = 0; i < recentN; i++)
+            {
+                MayaRequest rr = ordered[i];
+                if (rr.DecodeTokS > 0)
+                {
+                    decSum += rr.DecodeTokS; decN++;
+                    if (lastDec == null) lastDec = rr;
+                }
+            }
+            if (lastDec != null)
+            {
+                st.LastDecodeTokS = lastDec.DecodeTokS;
+                st.LastTtftS = lastDec.FirstTokenS;
+            }
+            st.DecodeMean = decN > 0 ? decSum / decN : 0;
+            st.Count = decN;
+            return st;
         }
 
         private static string FallbackReqTitle(MayaRequest r)
@@ -6900,6 +7036,10 @@ print(json.dumps(out))
             b.ReadEstPct = d.ReadEstPct;
             b.ReadSpeed = d.ReadSpeed;
             b.ReadEstTokens = d.ReadEstTokens;
+            b.RecentDecodeMean = d.RecentDecodeMean;
+            b.LastDecodeTokS = d.LastDecodeTokS;
+            b.LastTtftS = d.LastTtftS;
+            b.RecentCount = d.RecentCount;
             b.PromptTokens = d.PromptTokens;
             b.ReadDone = d.ReadDone;
             b.ReadTotal = d.ReadTotal;
@@ -7145,6 +7285,10 @@ print(json.dumps(out))
             mayaD.MaxTokens = s.MayaMaxTokens;
             mayaD.Queued = s.MayaQueued;
             mayaD.Requests = _maya != null ? _maya.Requests : null;
+            mayaD.RecentDecodeMean = s.MayaRecentDecodeMean;
+            mayaD.LastDecodeTokS = s.MayaLastDecodeTokS;
+            mayaD.LastTtftS = s.MayaLastTtftS;
+            mayaD.RecentCount = s.MayaRecentCount;
 
             // 备机 GPU 上实际在跑什么：Strata / Ollama / ComfyUI / 其他进程
             bool lanCustom = false;
@@ -7254,7 +7398,9 @@ print(json.dumps(out))
             else if (_lanSess != null)
             {
                 lanD.Up = _lanSess.Up;
-                lanD.Model = _lanSess.Model;
+                // /metrics.engine.model 是内部引擎名（如 Qwen4-35B-A3B-Compact-abliterated.strata）；
+                // 对外显示用 LanProbe 从 /health.model 取到的主模型 ID（例如 swift-1.5-iq3_s）。
+                lanD.Model = _lan != null && !string.IsNullOrEmpty(_lan.Model) ? _lan.Model : _lanSess.Model;
                 lanD.Busy = _lanSess.Busy;
                 lanD.State = _lanSess.State;
                 lanD.Phase = _lanSess.Phase;
@@ -7263,6 +7409,9 @@ print(json.dumps(out))
                 lanD.TokPerSMean = _lanSess.TokPerSMean;
                 lanD.PrefillTokPerS = _lanSess.PrefillTokPerS;
                 lanD.ReadingEta = _lanSess.ReadingEta;
+                lanD.ReadEstPct = _lanSess.ReadEstPct;
+                lanD.ReadSpeed = _lanSess.ReadSpeed;
+                lanD.ReadEstTokens = _lanSess.ReadEstTokens;
                 lanD.PromptTokens = _lanSess.PromptTokens;
                 lanD.ReadDone = _lanSess.ReadDone;
                 lanD.ReadTotal = _lanSess.ReadTotal;
@@ -7270,6 +7419,15 @@ print(json.dumps(out))
                 lanD.MaxTokens = _lanSess.MaxTokens;
                 lanD.Queued = _lanSess.Queued;
                 lanD.Requests = _lanSess.Requests;
+                try
+                {
+                    RecentSpeedStats lss = CalcRecentSpeed(lanD.Requests);
+                    lanD.RecentDecodeMean = lss.DecodeMean;
+                    lanD.LastDecodeTokS = lss.LastDecodeTokS;
+                    lanD.LastTtftS = lss.LastTtftS;
+                    lanD.RecentCount = lss.Count;
+                }
+                catch { }
             }
 
             List<SessionLane> allLanes = new List<SessionLane>();
@@ -9830,10 +9988,10 @@ print(json.dumps(out))
                         if (s.MayaReadTotal > 0) { rTotal = s.MayaReadTotal; }
                         else if (s.MayaPromptTokens > 0) { rTotal = s.MayaPromptTokens; }
                     }
-                    if (mayaCard && ((rTotal > 0 && rEstTokens > 0) || rEst > 0 || rSpeed > 0))
+                    if ((mayaCard || object.ReferenceEquals(b, s.SessLanB)) && ((rTotal > 0 && rEstTokens > 0) || rEst > 0 || rSpeed > 0))
                     {
-                        // 本机模型：显示「预估已读 / 总共需要」的 token、稳定后的读取速度与分段 ETA。
-                        double rEta = s.MayaReadingEta > 0 ? s.MayaReadingEta : b.ReadingEta;
+                        // 本机/备机模型统一显示「预估已读 / 总共需要」的 token、窗口读取速度与分段 ETA。
+                        double rEta = mayaCard && s.MayaReadingEta > 0 ? s.MayaReadingEta : b.ReadingEta;
                         if (rTotal > 0 && rEstTokens > 0)
                         {
                             if (rEstTokens > rTotal) rEstTokens = rTotal;
@@ -9906,7 +10064,7 @@ print(json.dumps(out))
                         live.Add(Theme.M("/"));
                         AddTok(live, b.MaxTokens);
                     }
-                    if (b.Source == "maya" && s.MayaRecentDecodeMean > 0)
+                    if (b.RecentDecodeMean > 0)
                     {
                         // 顶部 tok/s 是服务端 2 秒窗口瞬时解码速度；这里同时给出本单均值与近期已完成请求的纯解码均值。
                         live.Add(Theme.G(12));
@@ -9917,7 +10075,7 @@ print(json.dumps(out))
                             live.Add(Theme.M(" · "));
                         }
                         live.Add(Theme.M("解码均 "));
-                        live.Add(Theme.S(RateText(s.MayaRecentDecodeMean)));
+                        live.Add(Theme.S(RateText(b.RecentDecodeMean)));
                         live.Add(Theme.M(" tok/s"));
                     }
                     else
@@ -9945,18 +10103,18 @@ print(json.dumps(out))
             }
             else
             {
-                if (b.Source == "maya" && s.MayaRecentCount > 0 && s.MayaLastDecodeTokS > 0)
+                if (b.RecentCount > 0 && b.LastDecodeTokS > 0)
                 {
-                    // 请求完成后保留最近一次的真实解码速度与首字延迟，否则空闲时只剩 token 累计数，看不出模型快慢。
+                    // 请求完成后保留最近一次的真实解码速度与首字延迟，本机/备机一致，空闲时也看得出模型快慢。
                     live.Add(Theme.M("上次解码 "));
-                    live.Add(Theme.S(RateText(s.MayaLastDecodeTokS)));
+                    live.Add(Theme.S(RateText(b.LastDecodeTokS)));
                     live.Add(Theme.M(" tok/s"));
-                    if (s.MayaLastTtftS > 0)
-                        live.Add(Theme.M(" · 首字 " + Fmt.Duration(s.MayaLastTtftS)));
-                    if (s.MayaRecentDecodeMean > 0)
+                    if (b.LastTtftS > 0)
+                        live.Add(Theme.M(" · 首字 " + Fmt.Duration(b.LastTtftS)));
+                    if (b.RecentDecodeMean > 0)
                     {
                         live.Add(Theme.M(" · 近期均值 "));
-                        live.Add(Theme.S(RateText(s.MayaRecentDecodeMean)));
+                        live.Add(Theme.S(RateText(b.RecentDecodeMean)));
                         live.Add(Theme.M(" tok/s"));
                     }
                 }
@@ -10170,12 +10328,16 @@ print(json.dumps(out))
                 else if (prim.Reading)
                 {
                     ft.Add(new Theme.Seg(tag + "读词", true, 0f, Theme.Cpu));
-                    bool estRead = object.ReferenceEquals(prim, s.SessMayaB) && (s.MayaReadEstPct > 0 || s.MayaReadSpeed > 0);
+                    bool primMaya = object.ReferenceEquals(prim, s.SessMayaB);
+                    bool primLan = object.ReferenceEquals(prim, s.SessLanB);
+                    bool estRead = (primMaya && (s.MayaReadEstPct > 0 || s.MayaReadSpeed > 0 || s.MayaReadEstTokens > 0))
+                        || (primLan && (prim.ReadEstPct > 0 || prim.ReadSpeed > 0 || prim.ReadEstTokens > 0));
                     if (estRead)
                     {
-                        double esTokens = s.MayaReadEstTokens > 0 ? s.MayaReadEstTokens : (prim.ReadEstTokens > 0 ? prim.ReadEstTokens : prim.ReadDone);
-                        long eTotal = s.MayaReadTotal > 0 ? s.MayaReadTotal : (prim.ReadTotal > 0 ? prim.ReadTotal : s.MayaPromptTokens);
-                        double rs = s.MayaReadSpeed > 0 ? s.MayaReadSpeed : prim.PrefillTokPerS;
+                        double esTokens = primMaya && s.MayaReadEstTokens > 0 ? s.MayaReadEstTokens : (prim.ReadEstTokens > 0 ? prim.ReadEstTokens : prim.ReadDone);
+                        long eTotal = primMaya && s.MayaReadTotal > 0 ? s.MayaReadTotal : (prim.ReadTotal > 0 ? prim.ReadTotal : (primMaya ? s.MayaPromptTokens : prim.PromptTokens));
+                        double rs = primMaya && s.MayaReadSpeed > 0 ? s.MayaReadSpeed : (prim.ReadSpeed > 0 ? prim.ReadSpeed : prim.PrefillTokPerS);
+                        double eEta = primMaya && s.MayaReadingEta > 0 ? s.MayaReadingEta : prim.ReadingEta;
                         if (eTotal > 0 && esTokens > 0)
                         {
                             if (esTokens > eTotal) esTokens = eTotal;
@@ -10191,10 +10353,10 @@ print(json.dumps(out))
                             ft.Add(Theme.S(RateText(rs)));
                             ft.Add(Theme.M(" tok/s"));
                         }
-                        if (s.MayaReadingEta > 0)
+                        if (eEta > 0)
                         {
                             ft.Add(Theme.G(10));
-                            ft.Add(Theme.M("还需≈" + (s.MayaReadingEta < 1 ? "<1 秒" : Fmt.Eta(s.MayaReadingEta))));
+                            ft.Add(Theme.M("还需≈" + (eEta < 1 ? "<1 秒" : Fmt.Eta(eEta))));
                         }
                     }
                     else
@@ -10831,9 +10993,12 @@ print(json.dumps(out))
                 {
                     if (lb.Reading)
                     {
-                        pct = lb.ReadTotal > 0 ? (float)((double)lb.ReadDone / lb.ReadTotal) : 0f;
+                        double epL = lb.ReadEstPct > 0 ? lb.ReadEstPct : (lb.ReadTotal > 0 ? (double)lb.ReadDone / lb.ReadTotal : 0);
+                        pct = (float)epL;
                         detail = "Strata 读词";
-                        if (pct > 0f) detail += " " + ((int)Math.Round(pct * 100.0)) + "%";
+                        if (epL > 0) detail += " " + ((int)Math.Round(Math.Min(1.0, epL) * 100.0)) + "%";
+                        double rsL = lb.ReadSpeed > 0 ? lb.ReadSpeed : lb.PrefillTokPerS;
+                        if (rsL >= 1) detail += " " + RateText(rsL) + " tok/s";
                         accent = Theme.Cpu;
                     }
                     else
